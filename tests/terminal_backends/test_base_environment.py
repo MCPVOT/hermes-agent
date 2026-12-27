@@ -287,6 +287,33 @@ class TestSnapshotFileModes:
             os.umask(old_umask)
 
 
+class TestQuoteCwdForCd:
+    """A ``~/...`` cd target must survive a HOME that contains a space."""
+
+    def test_home_expansion_is_quoted(self):
+        assert BaseEnvironment._quote_cwd_for_cd("~/") == '"$HOME"'
+        assert BaseEnvironment._quote_cwd_for_cd("~/proj").startswith('"$HOME"/')
+        assert BaseEnvironment._quote_cwd_for_cd("~") == "~"
+        assert BaseEnvironment._quote_cwd_for_cd("/tmp/my dir") == "'/tmp/my dir'"
+
+    @pytest.mark.platforms("posix")
+    def test_cd_into_a_home_with_a_space_resolves(self, tmp_path, monkeypatch):
+        import subprocess
+
+        home = tmp_path / "John Doe"
+        proj = home / "my proj"
+        proj.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        for cwd, expected in (("~", home), ("~/", home), ("~/my proj", proj)):
+            quoted = BaseEnvironment._quote_cwd_for_cd(cwd)
+            proc = subprocess.run(
+                ["bash", "-c", f"cd {quoted} && pwd -P"],
+                capture_output=True, text=True, env={**os.environ, "HOME": str(home)},
+            )
+            assert proc.returncode == 0, f"{cwd!r} -> {quoted!r}: {proc.stderr}"
+            assert proc.stdout.strip() == str(expected.resolve())
+
+
 class TestExtractCwdFromOutput:
     def test_happy_path(self):
         env = _TestableEnv()

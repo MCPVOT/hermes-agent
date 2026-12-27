@@ -456,13 +456,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     @staticmethod
     def _quote_cwd_for_cd(cwd: str) -> str:
         """Quote a ``cd`` target while preserving ``~`` expansion (``~/...``
-        goes through ``$HOME`` so suffixes with spaces stay one word)."""
+        goes through ``$HOME`` so suffixes with spaces stay one word).
+
+        The ``$HOME`` expansion is quoted too: left bare, a home path containing whitespace
+        (``C:\\Users\\John Doe`` under Git Bash, or a POSIX account whose home has a space)
+        word-splits and ``cd`` fails with "too many arguments".
+        """
         if cwd == "~":
             return cwd
         if cwd == "~/":
-            return "$HOME"
+            return '"$HOME"'
         if cwd.startswith("~/"):
-            return f"$HOME/{shlex.quote(cwd[2:])}"
+            return f'"$HOME"/{shlex.quote(cwd[2:])}'
         return shlex.quote(cwd)
 
     def _quote_shell_path(self, path: str) -> str:
