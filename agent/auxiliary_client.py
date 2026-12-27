@@ -7968,7 +7968,7 @@ def _call_llm_impl(
             if exc is None:
                 return resp
             failure = _primary_failure(req, exc)
-            if not aux_errors.same_provider_retry(failure.verdict):
+            if not _should_retry_same_provider(task, failure, ""):
                 break
 
     def _perform(step: _LadderStep) -> Any:

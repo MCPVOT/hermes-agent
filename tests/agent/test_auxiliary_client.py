@@ -2107,6 +2107,45 @@ class TestTransientTransportRetry:
         assert primary.chat.completions.create.call_count == 1
         assert fb_client.chat.completions.create.call_count == 1
 
+
+    def test_a_fast_blip_then_timeout_stops_after_the_first_retry(self):
+        """The critical-path timeout carve-out applies on the retry too: attempt 1 is a cheap
+        503 (retry allowed), the retry hits a full-budget timeout, and no third timeout window
+        is spent on the same provider (#54465/#89445)."""
+        class _Blip(Exception):
+            status_code = 503
+        class _Timeout(Exception):
+            pass
+        _Timeout.__name__ = "APITimeoutError"
+
+        primary = MagicMock()
+        primary.base_url = "https://openrouter.ai/api/v1"
+        primary.chat.completions.create.side_effect = [
+            _Blip("503"), _Timeout("Request timed out."), _Blip("should never run"),
+        ]
+
+        fb_client = MagicMock()
+        fb_client.base_url = "https://api.openai.com/v1"
+        fb_client.chat.completions.create.return_value = {"fallback": True}
+
+        p1, p2, p3 = self._patches(primary)
+        with (
+            p1, p2, p3,
+            patch("agent.auxiliary_client.time.sleep", lambda *_: None),
+            patch(
+                "agent.auxiliary_client._try_configured_fallback_chain",
+                return_value=(None, None, ""),
+            ),
+            patch(
+                "agent.auxiliary_client._try_main_agent_model_fallback",
+                return_value=(fb_client, "fb-model", "openai"),
+            ),
+        ):
+            result = call_llm(task="compression", messages=[{"role": "user", "content": "hi"}])
+        assert result == {"fallback": True}
+        assert primary.chat.completions.create.call_count == 2
+        assert fb_client.chat.completions.create.call_count == 1
+
     def test_vision_skips_same_provider_retry_on_timeout(self):
         """Vision is on the interactive critical path: the turn holding the
         image cannot answer, and because turns are serialised the following
