@@ -166,3 +166,27 @@ def test_unreadable_plugin_dir_is_skipped_by_every_manifest_scan(monkeypatch, tm
     assert loader_names == ["good"]
     assert listed_names == ["good"]
     assert caplog.text.count("Skipping unreadable plugin directory") == 2
+
+
+def test_non_string_manifest_name_is_reported_not_a_discovery_crash(monkeypatch, tmp_path):
+    """A plugin.yaml whose ``name`` is a list/mapping (hand edit or typo) used to make the
+    discovery key unhashable and crash every verb that resolves plugins."""
+    user_dir = tmp_path / "plugins"
+    bundled_dir = tmp_path / "bundled"
+    bundled_dir.mkdir()
+    (user_dir / "broken").mkdir(parents=True)
+    (user_dir / "broken" / "plugin.yaml").write_text(
+        "name: [a, b]\nversion: 1.0.0\ndescription: d\n", encoding="utf-8")
+    (user_dir / "good").mkdir()
+    (user_dir / "good" / "plugin.yaml").write_text(
+        "name: good\nversion: 1.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(plugins_cmd, "_plugins_dir", lambda: user_dir)
+    monkeypatch.setattr("hermes_cli.plugins.get_bundled_plugins_dir", lambda: bundled_dir)
+    monkeypatch.setattr(importlib.metadata, "entry_points", list)
+
+    inv = plugins_cmd._discover_all_plugins()
+
+    assert any(entry[0] == "good" for entry in inv)
+    broken_dir = user_dir / "broken"
+    assert broken_dir in inv.errors
+    assert inv.errors[broken_dir]

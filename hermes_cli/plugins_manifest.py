@@ -671,6 +671,11 @@ def parse_manifest_file(
                            manifest_file, type(data).__name__)
             return None
         name = data.get("name", plugin_dir.name)
+        if not isinstance(name, str) or not name.strip():
+            logger.warning(
+                "Failed to parse %s: `name` must be a non-empty string, got %r",
+                manifest_file, name)
+            return None
         key = tree_key(prefix, plugin_dir.name, name)
         kind = _manifest_kind(data, key, plugin_dir)
         logger.debug(

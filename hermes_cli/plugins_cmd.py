@@ -970,7 +970,11 @@ def _read_manifest_info(d: Path, prefix: str):
             manifest = {}
         if not isinstance(manifest, dict):
             manifest = {}
-        name = manifest.get("name", d.name)
+        raw_name = manifest.get("name")
+        # A non-string name (a list/mapping from a typo or hand edit) is not a usable key;
+        # listing falls back to the directory name and the parse-error path reports why it
+        # does not load, instead of making the discovery key unhashable.
+        name = raw_name if isinstance(raw_name, str) and raw_name.strip() else d.name
     key = f"{prefix}/{d.name}" if prefix else name
     # The declared text (``1.10``, not the float ``1.1``), read as the app's desktop-half marker reads it.
     return name, package_manifest_version(d), manifest.get("description", ""), key
