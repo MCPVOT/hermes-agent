@@ -265,6 +265,25 @@ def _notice_lines(results) -> list[str]:
     return ["", *notice] if notice else []
 
 
+# How much of the delegation's ``context`` a completion notice echoes back. The notice lands in the
+# parent chat, which already holds the text a /review briefing was built from (up to 10 messages x
+# 12,000 chars, #175094): the notice names the context, it does not re-inject it.
+_CONTEXT_ECHO_CHARS = 400
+
+
+def _notice_context(context) -> str:
+    """The delegation's ``context`` as the notice echoes it: the first ``_CONTEXT_ECHO_CHARS`` (400)
+    characters, then a cut marker naming how many were left out (#175094). Shorter contexts are
+    returned verbatim. The worker still receives the full context
+    (``agent.review_engine.build_review_task`` / ``delegate_task``); only the notice is bounded."""
+    text = str(context or "")
+    if len(text) <= _CONTEXT_ECHO_CHARS:
+        return text
+    omitted = len(text) - _CONTEXT_ECHO_CHARS
+    return (f"{text[:_CONTEXT_ECHO_CHARS]}"
+            f"...({omitted} more characters omitted; the subagent received the full context)")
+
+
 def _preamble(evt: dict, title: str, intro: str, completed_at: float, *, with_goal: bool) -> list[str]:
     """Shared preamble: title, intro, blank, dispatch time, [goal], context/toolsets, role+model."""
     lines = [title, intro, ""]
@@ -275,7 +294,7 @@ def _preamble(evt: dict, title: str, intro: str, completed_at: float, *, with_go
     if with_goal:
         lines.append(f"Original goal: {evt.get('goal', '') or ''}")
     if evt.get("context"):
-        lines.append(f"Context you provided: {evt['context']}")
+        lines.append(f"Context you provided: {_notice_context(evt['context'])}")
     if evt.get("toolsets"):
         lines.append(f"Toolsets: {', '.join(evt['toolsets'])}")
     lines.append(f"Role: {evt.get('role') or 'leaf'}" + (f"   Model: {evt['model']}" if evt.get("model") else ""))
