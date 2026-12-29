@@ -150,6 +150,42 @@ def _home_spellings(paths, command: str) -> list[str]:
     return absolute + list(dict.fromkeys(relative))
 
 
+# A home-prefixed path token: `~`, `$HOME`, `${HOME}`, `$HERMES_HOME`, `${HERMES_HOME}` followed by
+# one or more `/…` segments (stops at shell word/quoted boundaries).
+_HOME_DOT_SEGMENT_RE = re.compile(
+    r"(?<![\w~$])(?P<prefix>(?i:\$\{home\}|\$home|\$\{hermes_home\}|\$hermes_home|~))"
+    r"(?P<tail>(?:/[^/\s'\"`;|&<>()]*)+)"
+)
+
+
+def collapse_home_dot_segments(command: str) -> str:
+    """Resolve ``.`` and empty path segments after a home prefix: ``~/./.bashrc``, ``~//.bashrc``,
+    ``$HOME/./.bashrc`` name the same file as ``~/.bashrc`` (#174818).
+
+    A shell drops those segments before opening the file, while every home-prefixed rule names the
+    startup / credential / SSH / Hermes file directly after the prefix, so the equivalent spelling
+    passed detection as safe. Only home-prefixed tokens are rewritten (``a/./b`` stays as typed); a
+    ``..`` that climbs out of the home (``~/../x``) leaves the token as written rather than guessing,
+    and a trailing separator is kept (``~/.ssh/`` is the directory rule's spelling).
+    """
+    def collapse(match: re.Match) -> str:
+        prefix, tail = match.group("prefix"), match.group("tail")
+        stack: list[str] = []
+        for segment in tail.split("/"):
+            if segment in ("", "."):
+                continue
+            if segment == "..":
+                if not stack:
+                    return match.group(0)  # climbs out of the home: leave the token alone
+                stack.pop()
+                continue
+            stack.append(segment)
+        body = "/".join(stack)
+        return prefix + "/" + body + ("/" if body and tail.endswith("/") else "")
+
+    return _HOME_DOT_SEGMENT_RE.sub(collapse, command)
+
+
 def _rewrite_resolved_user_home(command: str) -> str:
     """User home (expanduser / realpath / $HOME) -> ``~/``; no-op when unset, degenerate, or unresolvable."""
     try:

@@ -28,7 +28,8 @@ from approval.detection.fetch_exec import (
 )
 from approval.detection.grep_spans import _grep_safe_detection_variant, _quoted_grep_pattern_spans  # re-exported
 from approval.detection.hermes_store import _HERMES_HOME_BARE, _HERMES_STORE_FILE, _HERMES_STORE_PATH, _HERMES_STORE_ROOT
-from approval.detection.home_fold import _rewrite_resolved_hermes_home, _rewrite_resolved_user_home
+from approval.detection.home_fold import (
+    _rewrite_resolved_hermes_home, _rewrite_resolved_user_home, collapse_home_dot_segments)
 from approval.detection.output_options import OUTPUT_OPTION_TOOLS, output_operands
 from approval.detection.shell_tokens import _shell_tokens_with_spans
 from approval.detection.windows_hardline import whatif_preview_is_real, windows_hardline_patterns, windows_whatif_strict_patterns
@@ -1017,6 +1018,9 @@ def _normalize_command_for_detection(command: str) -> str:
     # Strip backslash-escapes (r\m -> rm) and empty-string literals (r''m -> rm).
     command = re.sub(r'\\([^\n])', r'\1', command)
     command = re.sub(r"''|\"\"", '', command)
+    # `~/./.bashrc`, `~//.bashrc`, `$HOME/./.bashrc` open the same startup file as `~/.bashrc`
+    # (#174818): after the fold and splices above, so the home prefixes are all in `~`/`$HOME` form.
+    command = collapse_home_dot_segments(command)
     # Collapse $IFS / ${IFS...} (incl. `${IFS:0:1}`) to a space: IFS defaults to whitespace, so `rm${IFS}-rf${IFS}/`
     # runs as `rm -rf /`, and every pattern — incl. the hardline floor — anchors on literal \s between tokens.
     return re.sub(r'\$\{IFS\b[^}]*\}|\$IFS\b', ' ', command)
