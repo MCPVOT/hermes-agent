@@ -101,8 +101,10 @@ _RE_USERNAME = re.compile(
 
 
 def _normalize_text(value: str) -> str:
-    value = unicodedata.normalize("NFKD", value).lower()
-    return re.sub(r"[^a-z0-9]+", " ", value).strip()
+    # NFKD separates an accent into a combining mark; drop it so "vérification" stays one word
+    # ("verification"), never splits at the mark into "ve rification".
+    folded = "".join(ch for ch in unicodedata.normalize("NFKD", value) if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
 
 
 @dataclass(frozen=True)
@@ -185,9 +187,23 @@ def classify_login_control(control: LoginControl) -> Optional[ClassifiedLoginCon
     return None
 
 
+# Second-factor wording in the languages the masked code prompt is shown in: the qualifier may
+# precede the code word ("Verification code", "Código de verificación") or follow it ("Code de
+# vérification", "Code reçu"), and some pages only name its length ("6-digit code", "Saisissez le
+# code à 6 chiffres"). ``_normalize_text`` folds the accents ("reçu" -> "recu"). A postal code is an
+# address field: the length wording never applies to it.
+_OTP_QUALIFIER = (
+    r"one[\s-]?time|verification|verificacion|security|securite|seguridad|auth(?:entication|enticator)?|"
+    r"authentification|autenticacion|2fa|two[\s-]?factor|mfa|totp|otp|passcode|sms|confirmation|confirmacion|"
+    r"recu|recue|recibido|saisi(?:r|ssez)?|envoye|enviado"
+)
+_OTP_CODE = r"code(?!\s+postal)|codigo(?!\s+postal)|pin|token"
+_OTP_LENGTH = r"\d+\s*(?:chiffres?|digits?|digitos?)"
 _RE_OTP = re.compile(
-    r"\b(?:one[\s-]?time|verification|security|auth(?:entication|enticator)?|2fa|two[\s-]?factor|mfa|totp|otp|"
-    r"passcode|sms)\b.*\b(?:code|pin|token)\b|\b(?:otp|totp|2fa|mfa|verification\s*code|passcode)\b"
+    rf"\b(?:{_OTP_QUALIFIER})\b.*\b(?:{_OTP_CODE})\b"
+    rf"|\b(?:{_OTP_CODE})\b.*\b(?:{_OTP_QUALIFIER})\b"
+    rf"|\b(?:{_OTP_CODE})\b.*{_OTP_LENGTH}\b|{_OTP_LENGTH}\b.*\b(?:{_OTP_CODE})\b"
+    r"|\b(?:otp|totp|2fa|mfa|verification\s*code|passcode)\b"
 )
 
 
