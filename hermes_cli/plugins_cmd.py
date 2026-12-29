@@ -539,19 +539,36 @@ def _require_installed_plugin(name: str, plugins_dir: Path, console) -> Path:
     return target
 
 
-def _unknown_plugin_message(name: str, *, downloaded_only: bool = False, entries=None) -> Text:
-    """``No plugin named ...`` (or an ambiguity error naming every match) with the exact-name rule."""
+def _ambiguous_plugin_entries(name: str, *, downloaded_only: bool = False, entries=None) -> list:
+    """The discovered rows *name* ambiguously names (more than one match), else ``[]``.
+
+    The one ambiguity rule behind both the CLI's ``_unknown_plugin_message`` and the dashboard
+    toggle: the exact manifest name (through the legacy alias) must match more than one row, else
+    the bare-leaf matches do (the maintenance filter only for downloaded-only callers). *entries*
+    is the inventory the caller's resolver used, so the classification matches the refusal."""
     if entries is None:
         entries = _discover_all_plugins(for_maintenance=True) if downloaded_only else _discover_all_plugins()
-    from hermes_cli.left_core_migration import legacy_plugin_alias, moved_plugin_hint
+    from hermes_cli.left_core_migration import legacy_plugin_alias
     target = legacy_plugin_alias(name) or name
     ambiguous = [entry for entry in entries if target == entry[0]]
     if len(ambiguous) <= 1:
         ambiguous = _leaf_matches(entries, name, for_maintenance=downloaded_only)
-    if len(ambiguous) > 1:
-        listing = ", ".join(f"{e[5]} ({e[4]})" for e in ambiguous)
+    return ambiguous if len(ambiguous) > 1 else []
+
+
+def _ambiguous_plugin_details(ambiguous: list) -> str:
+    """The shared ambiguity listing: every match by key and directory, then the full-key hint."""
+    listing = ", ".join(f"{e[5]} ({e[4]})" for e in ambiguous)
+    return f"Matches multiple plugins: {listing}. Use the full key (e.g. `{ambiguous[0][5]}`)."
+
+
+def _unknown_plugin_message(name: str, *, downloaded_only: bool = False, entries=None) -> Text:
+    """``No plugin named ...`` (or an ambiguity error naming every match) with the exact-name rule."""
+    if entries is None:
+        entries = _discover_all_plugins(for_maintenance=True) if downloaded_only else _discover_all_plugins()
+    if ambiguous := _ambiguous_plugin_entries(name, downloaded_only=downloaded_only, entries=entries):
         message = _literal(f"Ambiguous plugin name '{name}'.", "red")
-        return message.append(f" Matches multiple plugins: {listing}. Use the full key (e.g. `{ambiguous[0][5]}`).")
+        return message.append(" " + _ambiguous_plugin_details(ambiguous))
     scope = (" This command only works on downloaded plugins; bundled ones can only be enabled or disabled."
              if downloaded_only else " Bundled plugins can only be enabled or disabled.")
     message = _literal(f"No plugin named '{name}'.", "red")
@@ -564,6 +581,7 @@ def _unknown_plugin_message(name: str, *, downloaded_only: bool = False, entries
         listing = ", ".join(f"{row[5]} ({row[4]})" for row in project)
         return message.append(f" In this folder it names a project plugin: {listing}. Only `hermes plugins list`, "
                               "`show`, `enable` and `disable` work on project plugins, by their full key.")
+    from hermes_cli.left_core_migration import moved_plugin_hint
     if moved := moved_plugin_hint(name):
         return message.append(f" {moved}")
     return message.append(" Run `hermes plugins list` to see the exact names "
@@ -1401,6 +1419,10 @@ def dashboard_set_agent_plugin_enabled(name: str, *, enabled: bool, force: bool 
     *force* disables it even while it runs a profile elsewhere."""
     key = _resolve_plugin_key(name)
     if key is None:
+        # The resolver refuses to guess between rows that share a manifest name: say so and list the
+        # keys (the CLI's own ambiguity wording) instead of reporting the plugin as missing (#178794).
+        if ambiguous := _ambiguous_plugin_entries(name):
+            return {"ok": False, "error": f"Ambiguous plugin name '{name}'. {_ambiguous_plugin_details(ambiguous)}"}
         return {"ok": False, "error": f"Plugin '{name}' is not installed or bundled."}
     from hermes_cli.plugins_admission import AdmissionRefused
 

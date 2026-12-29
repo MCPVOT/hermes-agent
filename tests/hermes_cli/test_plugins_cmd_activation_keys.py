@@ -259,3 +259,36 @@ def test_status_enables_a_user_model_provider_only_where_provider_discovery_impo
     status = {key: plugins_cmd._plugin_status(row[0], set(), set(), key=key, source=row[3], dir_path=row[4])
               == "enabled" for key, row in rows.items()}
     assert status == {**imported, "model-providers/substand": False}
+
+
+def test_dashboard_toggle_names_an_ambiguous_plugin_and_lists_both_keys(home):
+    """#178794: two plugins sharing a manifest name are refused as ambiguous, with the matching
+    keys — not reported as not installed, and without touching the config lists."""
+    one = _write_plugin(home / "plugins", "one/shared", "shared")
+    two = _write_plugin(home / "plugins", "two/shared", "shared")
+
+    result = plugins_cmd.dashboard_set_agent_plugin_enabled("shared", enabled=False)
+
+    assert result["ok"] is False and "name" not in result
+    error = result["error"]
+    assert error.startswith("Ambiguous plugin name 'shared'. Matches multiple plugins: ")
+    assert f"one/shared ({one})" in error and f"two/shared ({two})" in error
+    assert "Use the full key (e.g. `one/shared`)." in error
+    assert "<" not in error and "[red]" not in error  # plain text, no Rich markup
+    assert _lists() == (set(), set())
+
+
+def test_dashboard_toggle_still_accepts_the_full_key_of_an_ambiguous_plugin(home):
+    _write_plugin(home / "plugins", "one/shared", "shared")
+    _write_plugin(home / "plugins", "two/shared", "shared")
+
+    result = plugins_cmd.dashboard_set_agent_plugin_enabled("one/shared", enabled=False)
+
+    assert result["ok"] is True and result["name"] == "one/shared"
+    assert _lists() == (set(), {"one/shared"})
+
+
+def test_dashboard_toggle_keeps_the_missing_message_for_an_unknown_name(home):
+    result = plugins_cmd.dashboard_set_agent_plugin_enabled("definitely-no-such-plugin", enabled=False)
+    assert result == {"ok": False,
+                      "error": "Plugin 'definitely-no-such-plugin' is not installed or bundled."}
