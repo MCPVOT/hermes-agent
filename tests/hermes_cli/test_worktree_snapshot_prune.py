@@ -444,3 +444,59 @@ def test_exit_question_never_prompts_without_a_tty(repo, monkeypatch):
     info = {"path": str(wt), "repo_root": str(repo), "branch": "wt/hermes-exit"}
     assert worktree_exit.ask_exit_choice(info) == worktree_exit.KEEP
     assert "exit_choice" not in info and wt.exists()
+
+
+def _repo_with_unique_tree(tmp_path, *, local_trunk: bool):
+    """A no-remote repo with an idle tree holding one unique commit.
+
+    ``local_trunk`` keeps ``main`` as the baseline; otherwise the main checkout is left detached
+    and the only other local branch is ``scratch/not-a-trunk``, so ``_worktree_local_trunk`` is None.
+    """
+    repo = tmp_path / ("local-trunk" if local_trunk else "no-trunk")
+    _git(["init", "-q", "-b", "main" if local_trunk else "feature", str(repo)], tmp_path)
+    (repo / ".gitignore").write_text(".worktrees/\n", encoding="utf-8")
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    _git(["add", "-A"], repo)
+    _git(["commit", "-qm", "init"], repo)
+    (repo / ".worktrees").mkdir()
+    wt = repo / ".worktrees" / "hermes-notrunk"
+    _git(["worktree", "add", "-q", "-b", "hermes/hermes-notrunk", str(wt), "HEAD"], repo)
+    (wt / "work.py").write_text("unique work\n", encoding="utf-8")
+    _git(["add", "work.py"], wt)
+    _git(["commit", "-qm", "wip"], wt)
+    if not local_trunk:
+        _git(["checkout", "-q", "--detach"], repo)
+        _git(["branch", "-m", "feature", "scratch/not-a-trunk"], repo)
+    return repo, wt
+
+
+def test_no_comparison_trunk_preserves_the_idle_tree_and_its_branch(tmp_path, monkeypatch):
+    """With no remote-tracking refs and no local trunk, nothing can judge the commits merged or
+    unpushed: the sweep keeps the checkout and its original local branch (CLI guide guarantee)."""
+    from hermes_cli import worktree_sweep
+
+    repo, wt = _repo_with_unique_tree(tmp_path, local_trunk=False)
+    _idle(wt)
+    assert worktree_ops._worktree_local_trunk(str(wt)) is None
+    monkeypatch.setattr(worktree_ops, "_worktree_branch_pr_merged", lambda *a, **k: False)
+
+    worktree_sweep.run_sweep(str(repo), 24, worktree_sweep.sweep_settings())
+
+    assert wt.exists(), "a tree with no comparison trunk must be preserved"
+    assert _git(["rev-parse", "--verify", "refs/heads/hermes/hermes-notrunk"], repo)
+    assert _archives(repo) == []
+
+
+def test_a_local_trunk_still_archives_an_idle_unpushed_tree(tmp_path, monkeypatch):
+    """Control: a repo WITH a local trunk still finds the unique commit unpushed and reaps it."""
+    from hermes_cli import worktree_sweep
+
+    repo, wt = _repo_with_unique_tree(tmp_path, local_trunk=True)
+    _idle(wt)
+    assert worktree_ops._worktree_local_trunk(str(wt)) == "main"
+    monkeypatch.setattr(worktree_ops, "_worktree_branch_pr_merged", lambda *a, **k: False)
+
+    worktree_sweep.run_sweep(str(repo), 24, worktree_sweep.sweep_settings())
+
+    assert not wt.exists(), "an unpushed tree judged against a local trunk is still archived"
+    assert any(ref.endswith("/hermes-notrunk") for ref in _archives(repo))

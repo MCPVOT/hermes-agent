@@ -522,26 +522,31 @@ def _worktree_merge_base_ref(path: str, timeout: float = 5) -> Optional[str]:
     return None
 
 
+def _worktree_comparison_baseline(path: str, timeout: float = 5) -> Optional[str]:
+    """What this repo's scratch work is judged against: ``--remotes`` when any remote-tracking
+    ref exists, else the local trunk (``_worktree_local_trunk``). None = no comparison baseline
+    (nothing was ever pushed and there is no local trunk, or the probe failed): neither
+    "merged" nor "unpushed" can be concluded, so every consumer must preserve. May raise like
+    ``_git``."""
+    remote_refs = _git_out(["for-each-ref", "--format=%(refname)", "refs/remotes"], path, timeout=timeout)
+    if remote_refs is None:
+        return None
+    return "--remotes" if remote_refs else _worktree_local_trunk(path, timeout=timeout)
+
+
 def _worktree_has_unpushed_commits(worktree_path: str, timeout: int = 10) -> bool:
     """Whether a worktree has commits unreachable from any remote branch. Fails SAFE toward True.
 
     No remote-tracking refs = nothing was ever pushed, so the tree is compared against the local
-    trunk instead (``_worktree_local_trunk``); no trunk either -> True. A shallow boundary can
-    disconnect an older HEAD from origin/* so public commits look unpushed;
+    trunk instead (``_worktree_comparison_baseline``); no trunk either -> True. A shallow boundary
+    can disconnect an older HEAD from origin/* so public commits look unpushed;
     ``_deepen_shallow_repo`` first if affordable.
     """
     try:
-        remote_refs = _git_out(["for-each-ref", "--format=%(refname)", "refs/remotes"], worktree_path,
-                               timeout=timeout)
-        if remote_refs is None:
+        baseline = _worktree_comparison_baseline(worktree_path, timeout=timeout)
+        if baseline is None:
             return True
-        baseline = ["--remotes"]
-        if not remote_refs:
-            trunk = _worktree_local_trunk(worktree_path, timeout=timeout)
-            if trunk is None:
-                return True
-            baseline = [trunk]
-        unpushed = _git_out(["log", "--no-show-signature", "--oneline", "HEAD", "--not", *baseline],
+        unpushed = _git_out(["log", "--no-show-signature", "--oneline", "HEAD", "--not", baseline],
                             worktree_path, timeout=timeout)
         return unpushed is None or bool(unpushed)
     except Exception:
@@ -1083,6 +1088,14 @@ def _classify_prune_candidates(repo_root: str, candidates: list) -> list:
         # Never delete real work regardless of age: only clean, merged/pushed trees are reaped.
         if _worktree_is_dirty(str(entry), repo_root, timeout=5):
             return (entry, mtime, force, "dirty", None)
+        try:
+            baseline = _worktree_comparison_baseline(str(entry), timeout=5)
+        except Exception:
+            baseline = None
+        if baseline is None:
+            # No remote-tracking refs and no local trunk: nothing can judge the commits merged or
+            # unpushed, so "unknown baseline" is its own preserve verdict, never "unpushed".
+            return (entry, mtime, force, "no-baseline", None)
         keep_branch = False
         if _worktree_has_unpushed_commits(str(entry), timeout=5):
             # Squash-merge escape hatch: patch-equivalent commits are merged, not unpushed.
@@ -1126,7 +1139,8 @@ def _classify_prune_candidates(repo_root: str, candidates: list) -> list:
 
 
 # Preserving verdicts -> reason reported for trees past the stale-work cutoff.
-_PRESERVE_REASONS = {"dirty": "uncommitted changes", "unpushed": "unpushed commits"}
+_PRESERVE_REASONS = {"dirty": "uncommitted changes", "unpushed": "unpushed commits",
+                     "no-baseline": "no comparison trunk"}
 
 
 def removal_blocked(path: str) -> Optional[tuple[str, str]]:
