@@ -37,7 +37,7 @@ MARKER_BY_KIND = {
 
 # A title without provenance ranks as the user's.
 _TITLE_RANK = {None: 2, TitleSource.DERIVED: 0, TitleSource.LLM: 1, TitleSource.USER: 2}
-_NUMBERED_TITLE_RE = re.compile(r"^(.*?) #(\d+)$")
+_NUMBERED_TITLE_RE = re.compile(r"^(.*?) #([0-9]+)$")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -216,7 +216,13 @@ class SessionTitlesConfigMixin:
         if title == CANONICAL_BOT_CHAT_TITLE:
             return None if exact is None else SessionId(exact["session_id"])
         prefix = ascii_lower(title + " #")
-        numbered = [row for row in self._table(scope).values() if row["title"] is not None and ascii_lower(row["title"]).startswith(prefix)]
+        # Only a strict "#N" continuation (ASCII digits) counts: a free-form suffix such as
+        # "#draft" is a literal title, whatever its recency.
+        numbered = [
+            row for row in self._table(scope).values()
+            if row["title"] is not None and ascii_lower(row["title"]).startswith(prefix)
+            and (suffix := ascii_lower(row["title"])[len(prefix):]).isascii() and suffix.isdigit()
+        ]
         if numbered:
             return SessionId(max(numbered, key=lambda row: (row["started_at"], row["session_id"]))["session_id"])
         return None if exact is None else SessionId(exact["session_id"])

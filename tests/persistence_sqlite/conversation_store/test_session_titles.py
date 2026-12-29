@@ -235,12 +235,57 @@ class TestSanitizeTitle:
 class TestTitleLineage:
     """Tests for title lineage resolution and auto-numbering."""
 
+    @staticmethod
+    def _seed(db, rows):
+        """Seed (session_id, title, started_at) rows; started_at decides recency."""
+        for sid, title, started_at in rows:
+            create_session(db, sid, "cli")
+            set_session_title(db, sid, title)
+            db._conn.execute("UPDATE sessions SET started_at=? WHERE id=?", (started_at, sid))
+        db._conn.commit()
+
     def test_resolve_nonexistent_title(self, db):
         assert resolve_session_by_title(db, "nonexistent") is None
 
     def test_next_title_no_existing(self, db):
         """With no existing sessions, base title is returned as-is."""
         assert get_next_title_in_lineage(db, "my project") == "my project"
+
+    def test_numbered_continuation_wins_over_a_newer_free_form_suffix(self, db):
+        """#177981: `my thread #draft` is a literal title, not the latest continuation."""
+        self._seed(db, [("s1", "my thread", 1000), ("s2", "my thread #2", 2000),
+                        ("s3", "my thread #draft", 3000)])
+        assert resolve_session_by_title(db, "my thread") == "s2"
+
+    @pytest.mark.parametrize("suffix", ["#draft", "#notes", "#2x", "#2 #5", "#２"],
+                             ids=["draft", "notes", "2x", "two-spaces", "fullwidth-digit"])
+    def test_near_miss_suffix_does_not_shadow_the_exact_title(self, db, suffix):
+        """A newer non-continuation suffix is ignored: the exact row is still the answer."""
+        self._seed(db, [("s1", "my thread", 1000), ("s2", f"my thread {suffix}", 2000)])
+        assert resolve_session_by_title(db, "my thread") == "s1"
+
+    @pytest.mark.parametrize("suffix", ["#draft", "#２"], ids=["draft", "fullwidth-digit"])
+    def test_near_miss_suffix_without_the_exact_row_resolves_to_none(self, db, suffix):
+        """A near-miss suffix is not that title's continuation, so nothing resolves."""
+        self._seed(db, [("s1", f"my thread {suffix}", 2000)])
+        assert resolve_session_by_title(db, "my thread") is None
+
+    def test_fullwidth_number_is_a_literal_title_for_allocation_too(self, db):
+        """The allocation grammar matches the lookup: only ASCII `#N` is a continuation."""
+        self._seed(db, [("s1", "my thread", 1000), ("s2", "my thread #２", 2000)])
+        assert get_next_title_in_lineage(db, "my thread") == "my thread #2"
+        assert get_next_title_in_lineage(db, "my thread #２") == "my thread #２ #2"
+
+    def test_canonical_bot_chat_still_resolves_its_exact_row_only(self, db):
+        """Bot Chat keeps resolving its exact title even when a numbered sibling is newer."""
+        self._seed(db, [("s1", "Bot Chat", 1000), ("s2", "Bot Chat #2", 2000)])
+        assert resolve_session_by_title(db, "Bot Chat") == "s1"
+
+    @pytest.mark.parametrize("base", ["100% done", "issue #42 fix"], ids=["percent-base", "hash-base"])
+    def test_wildcard_and_hash_bases_still_resolve_their_numbered_continuation(self, db, base):
+        """`%` and `#` in the base keep resolving its strict `#N`, ignoring a newer `#draft`."""
+        self._seed(db, [("s1", base, 1000), ("s2", f"{base} #2", 2000), ("s3", f"{base} #draft", 3000)])
+        assert resolve_session_by_title(db, base) == "s2"
 
 
 class TestTitleSqlWildcards:

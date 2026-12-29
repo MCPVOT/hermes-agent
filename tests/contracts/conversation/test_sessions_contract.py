@@ -255,6 +255,10 @@ def test_title_lineage_lookups(backend, scope_a):
     # CONTRACT: missing titles resolve to None.
     assert store_a.sessions.get_by_title("nope") is None
     assert store_a.sessions.resolve_by_title("nope") is None
+    # CONTRACT: a free-form suffix ("#draft") is a literal title, not a "#N" continuation.
+    store_a.sessions.create(_new("sess-ti5c"))
+    store_a.sessions.set_title(SessionId("sess-ti5c"), "solo #draft")
+    assert store_a.sessions.resolve_by_title("solo") is None
 
 
 def test_set_title_source_rewrites_provenance_only(backend, scope_a):
