@@ -1457,7 +1457,9 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             return denied
         if choice is not None:
             if choice == "deny":
-                _record_denial(session_key)
+                # No _record_denial(): the breaker counts consecutive guardian LLM DENY verdicts.
+                # A transport's "deny" may mean "no decision yet" (card pending, delivery failed,
+                # expired), so like a CLI/gateway human denial it must not count (#177167).
                 return deny(spec.transport_denied, "denied")
             return grant(choice)
 

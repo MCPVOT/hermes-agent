@@ -189,6 +189,78 @@ def test_headless_smart_deny_increments_and_trips(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# A selected approval transport's deny is not a guardian verdict (#177167)
+# ---------------------------------------------------------------------------
+
+TRANSPORT_SESSION = "transport-breaker-session"
+
+
+def _configure_transport(monkeypatch, present):
+    """Manual-CLI context routed through a selected approval transport answering via *present*."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
+    monkeypatch.setattr(A, "_YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr(A, "_is_interactive_cli", lambda: True)
+    monkeypatch.setattr(A, "_is_gateway_approval_context", lambda: False)
+    monkeypatch.setattr(A, "detect_hardline_command", lambda command: (False, ""))
+    monkeypatch.setattr(A, "_check_sudo_stdin_guard", lambda command: (False, ""))
+    monkeypatch.setattr(A, "_match_user_deny_rule", lambda command: None)
+    monkeypatch.setattr(A, "_command_matches_permanent_allowlist", lambda command: False)
+    monkeypatch.setattr(A, "detect_dangerous_command",
+                        lambda command: (True, "transport-breaker-danger", f"risk:{command}"))
+    monkeypatch.setattr(approval_detection, "detect_dangerous_command",
+                        lambda command: (True, "transport-breaker-danger", f"risk:{command}"))
+    monkeypatch.setattr(A, "get_current_session_key", lambda *a, **k: TRANSPORT_SESSION)
+    monkeypatch.setattr(A, "is_approved", lambda *a, **k: False)
+    monkeypatch.setattr(A, "_get_denial_breaker_threshold", lambda: 3)
+    manager = SimpleNamespace(get_approval_transport=lambda name: SimpleNamespace(
+        name=name, plugin_id="fixture-approval", present=present))
+    monkeypatch.setattr(approval_prompt, "get_plugin_manager", lambda: manager)
+    monkeypatch.setattr(approval_context, "_get_approval_transport_config", lambda: ("phone", None))
+    A._reset_denials(TRANSPORT_SESSION)
+    return TRANSPORT_SESSION
+
+
+def test_three_transport_denials_do_not_trip_the_breaker(monkeypatch):
+    """A transport's ``deny`` can mean "no decision yet" (card pending, delivery failed, expired) —
+    not a guardian verdict. Three transport denials leave the tally alone and the third result is
+    the ordinary transport-denied message, with no CIRCUIT BREAKER text."""
+    answers = []
+    session_key = _configure_transport(
+        monkeypatch, lambda request: answers.append(request.command) or request.respond("deny"))
+    try:
+        results = [A.check_all_command_guards(f"dangerous transport {i}", "local") for i in range(3)]
+    finally:
+        A._reset_denials(session_key)
+
+    assert len(answers) == 3
+    for result in results:
+        assert result["approved"] is False
+        assert result["outcome"] == "denied"
+        assert "User denied this command through the selected approval transport" in result["message"]
+        assert BREAKER_MARKER not in result["message"]
+    with A._lock:
+        assert A._denial_tally.get(session_key, 0) == 0
+
+
+def test_three_transport_failures_do_not_trip_the_breaker(monkeypatch):
+    """An invalid/unavailable transport answer is no person's refusal either: no tally, no breaker."""
+    session_key = _configure_transport(monkeypatch, lambda request: {"choice": "once"})
+    try:
+        results = [A.check_all_command_guards(f"dangerous transport {i}", "local") for i in range(3)]
+    finally:
+        A._reset_denials(session_key)
+
+    for result in results:
+        assert result["approved"] is False
+        assert result["outcome"] == "transport_invalid"
+        assert BREAKER_MARKER not in result["message"]
+    with A._lock:
+        assert A._denial_tally.get(session_key, 0) == 0
+
+
+# ---------------------------------------------------------------------------
 # Eviction cap: the tally dict never grows past _DENIAL_TALLY_MAX_SESSIONS
 # ---------------------------------------------------------------------------
 
