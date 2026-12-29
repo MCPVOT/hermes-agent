@@ -845,6 +845,59 @@ def test_run_doctor_vendor_slug_policy_for_openai_api_endpoint(
     assert (warning in buf.getvalue()) is expects_warning
 
 
+def _run_doctor_for_model_config(monkeypatch, tmp_path, provider, default_model):
+    """run_doctor output for a config pinning ``model.provider`` / ``model.default``."""
+    home = tmp_path / ".hermes"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        "model:\n"
+        f"  provider: {provider}\n"
+        f"  default: {default_model}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(doctor_mod, "HERMES_HOME", home)
+    monkeypatch.setattr(doctor_mod, "PROJECT_ROOT", tmp_path / "project")
+    monkeypatch.setattr(doctor_mod, "_DHH", str(home))
+    (tmp_path / "project").mkdir(exist_ok=True)
+    monkeypatch.setitem(
+        sys.modules, "tools.schemas",
+        types.SimpleNamespace(check_tool_availability=lambda *a, **kw: ([], [])),
+    )
+    try:
+        from hermes_cli import auth as _auth_mod
+        monkeypatch.setattr(_auth_mod, "get_nous_auth_status_local", dict)
+        monkeypatch.setattr(_auth_mod, "get_codex_auth_status", dict)
+        monkeypatch.setattr(_auth_mod, "get_xai_oauth_auth_status", dict)
+    except Exception:
+        pass
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        doctor_mod.run_doctor(Namespace(fix=False))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("provider", ["vertex", "google-vertex"])
+def test_run_doctor_accepts_publisher_prefixed_vertex_models(monkeypatch, tmp_path, provider):
+    """Vertex's OpenAI-compatible endpoint mandates <publisher>/<model> (#179229).
+
+    Dropping the publisher prefix is HTTP 400 `Malformed publisher model`, so a slash-form model on
+    ``vertex`` is the provider's own ID, not an aggregator slug the warning should chase.
+    """
+    out = _run_doctor_for_model_config(monkeypatch, tmp_path, provider, "google/gemini-3.8-flash")
+
+    assert "is not a recognised provider" not in out
+    assert "uses a vendor/model slug but provider is" not in out
+    assert "Either set model.provider to 'openrouter', or drop the vendor prefix." not in out
+
+
+def test_run_doctor_still_warns_for_a_single_namespace_provider_with_a_slash_model(monkeypatch, tmp_path):
+    """The vendor-slug warning keeps its teeth for providers that do not take publisher prefixes."""
+    out = _run_doctor_for_model_config(monkeypatch, tmp_path, "anthropic", "vendor/claude-sonnet-4.6")
+
+    assert "model.default 'vendor/claude-sonnet-4.6' uses a vendor/model slug but provider is 'anthropic'" in out
+    assert "Either set model.provider to 'openrouter', or drop the vendor prefix." in out
+
+
 
 
 def _doctor_env_for_browser(monkeypatch, tmp_path):

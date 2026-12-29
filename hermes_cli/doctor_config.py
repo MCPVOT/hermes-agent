@@ -227,10 +227,12 @@ def _known_provider_ids(cfg: dict) -> tuple[set, list, Optional[Callable[..., An
 
 
 # Vendor/model slugs are valid on aggregators and any custom provider; Fireworks' native IDs are slash-form
-# (accounts/fireworks/models/...) and DeepInfra's catalog is exclusively vendor/model.
+# (accounts/fireworks/models/...) and DeepInfra's catalog is exclusively vendor/model. Vertex's
+# OpenAI-compatible endpoint mandates the publisher prefix: <publisher>/<model> (dropping it is HTTP 400
+# "Malformed publisher model"), so the publisher slug is the provider's own ID there (#179229).
 _VENDOR_SLUG_PROVIDERS = {
     "openrouter", "auto", "ai-gateway", "kilocode", "opencode-zen", "huggingface", "lmstudio", "nous", "nvidia",
-    "fireworks", "deepinfra",
+    "fireworks", "deepinfra", "vertex",
 }
 
 
