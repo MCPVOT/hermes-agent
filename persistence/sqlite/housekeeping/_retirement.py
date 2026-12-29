@@ -12,6 +12,21 @@ from ..gateway._routes import _EXPIRED, RETRY_HORIZON_S, ROUTE_FENCE_PREFIX, _re
 
 __all__ = ["prune_retired_tombstones"]
 
+_TOMBSTONE_TEXT_FIELDS = ('admission_id', 'principal_id', 'target_session_id', 'request_id')
+
+
+def _admission_tombstone(raw):
+    """The admission tombstone *raw* encodes, or None when it is valid JSON but not one: every identity field
+    ``retire_terminal_receipts`` writes must be a non-empty string. A malformed row under the prefix (a hand
+    edit or a foreign writer) is skipped and left in place, so one bad row cannot roll back the reclaim of
+    every other tombstone."""
+    row = json.loads(raw)
+    if not isinstance(row, dict):
+        return None
+    if not all(isinstance(row.get(field), str) and row[field] for field in _TOMBSTONE_TEXT_FIELDS):
+        return None
+    return row
+
 
 def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
     """Reclaim deletion tombstones retired more than *older_than* seconds ago: the terminal admission
@@ -28,7 +43,9 @@ def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
     cutoff = now - older_than
     for key, raw in conn.execute(f'SELECT key,value FROM state_meta WHERE key GLOB ? AND {_EXPIRED}',
                                  (ADMISSION_PREFIX + '*', cutoff)).fetchall():
-        row = json.loads(raw)
+        row = _admission_tombstone(raw)
+        if row is None:
+            continue
         conn.execute('DELETE FROM state_meta WHERE key IN (?,?,?,?)', (key, RESULT_PREFIX + row['admission_id'],
                      identity_key(row['principal_id'], row['target_session_id'], row['request_id']),
                      steer_evidence_key(row['admission_id'])))

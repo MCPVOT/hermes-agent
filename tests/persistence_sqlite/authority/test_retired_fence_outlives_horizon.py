@@ -15,6 +15,9 @@ from persistence.sqlite.authority._mutation import mutate_runtime_session
 from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
 from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, create_conflict
 from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from persistence.sqlite.conversation._store.terminal import (
+    ADMISSION_PREFIX, RESULT_PREFIX, identity_key, steer_evidence_key,
+)
 from persistence.sqlite.housekeeping._retirement import prune_retired_tombstones
 
 
@@ -128,3 +131,37 @@ def test_a_permanent_marker_an_earlier_release_wrote_for_a_swept_api_session_sta
     assert store.state_meta.get(RETIRED_PREFIX + "user-42") is not None
     with holder._read_ctx() as conn:
         assert create_conflict(conn, "user-42") == ("session_deleted", "Session was deleted; its id cannot be reused")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({}, id="missing-keys"),
+        pytest.param({"admission_id": None, "principal_id": "human", "target_session_id": "s", "request_id": "r"},
+                     id="null-admission-id"),
+        pytest.param({"admission_id": "broken", "principal_id": None, "target_session_id": "s", "request_id": "r"},
+                     id="null-principal"),
+        pytest.param({"admission_id": ["broken"], "principal_id": "human", "target_session_id": "s",
+                      "request_id": "r"}, id="non-string-id"),
+    ],
+)
+def test_a_malformed_admission_tombstone_is_skipped_not_fatal(store, fields):
+    """A valid-JSON row under the admission prefix that is not a complete admission tombstone (a hand
+    edit or a foreign writer) must not roll back the prune transaction: the pass skips it, leaves it
+    in place, and still reclaims the healthy sibling tombstone with its result and identity rows."""
+    holder = store.holder()
+    past = time.time() - 30 * 86400
+    store.state_meta.set(ADMISSION_PREFIX + "malformed", json.dumps({"retired_at": past, **fields}))
+    healthy = {"retired_at": past, "admission_id": "a1", "principal_id": "human",
+               "target_session_id": "s", "request_id": "r1"}
+    identity = identity_key("human", "s", "r1")
+    store.state_meta.set(ADMISSION_PREFIX + "a1", json.dumps(healthy))
+    store.state_meta.set(RESULT_PREFIX + "a1", json.dumps({"result": {"final_response": "ok"}}))
+    store.state_meta.set(identity, json.dumps("a1"))
+    store.state_meta.set(steer_evidence_key("a1"), json.dumps("needs_confirmation"))
+    holder._execute_write(lambda conn: prune_retired_tombstones(conn))
+    assert store.state_meta.get(ADMISSION_PREFIX + "malformed") is not None
+    assert store.state_meta.get(ADMISSION_PREFIX + "a1") is None
+    assert store.state_meta.get(RESULT_PREFIX + "a1") is None
+    assert store.state_meta.get(identity) is None
+    assert store.state_meta.get(steer_evidence_key("a1")) is None
