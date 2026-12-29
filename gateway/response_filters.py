@@ -15,6 +15,7 @@ from agent.turn_explainers import TurnExplainersMixin
 
 # Only these machinery kinds may vanish on a bare silence marker.
 from session_rules.display_kinds import (
+    HIDDEN_DISPLAY_KIND,
     INTERNAL_NOTIFICATION_DISPLAY_KIND,
     MACHINERY_DISPLAY_KINDS,
     NOTICE_PRESENTATION,
@@ -52,10 +53,14 @@ _BRACKETED_SILENCE_MARKERS = tuple(
 # Loop exit the agent stamps when a machinery turn ends with the model adding nothing
 # (agent/turn_empty_response.py NOTIFICATION_NO_REPLY_EXIT mirrors this; agent/ cannot import gateway/).
 NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
-# What a gateway producer's card may name (a liveness tick names internal_notification for its CLI
-# receipt). Closed, and kept apart from the silence set above so a kind added there never becomes
-# nameable; never a client-chosen presentation such as ``hidden``.
+# What a gateway producer's card may name. Closed, and kept apart from the silence set above so a
+# kind added there never becomes nameable; never a client-chosen presentation such as ``hidden`` —
+# a liveness tick's hidden wake is the one exception, accepted only beside its tick
+# (``session_automation.automation_display_metadata``).
 PRODUCER_CARD_KINDS = frozenset({INTERNAL_NOTIFICATION_DISPLAY_KIND, *PRODUCER_NOTICE_DISPLAY_KINDS, "plugin_card"})
+# A producer card whose one-line ``display_text`` receipt the persisted row keeps: the async-result
+# cards, and a liveness tick's hidden wake (its receipt is what an idle classic CLI opens the turn with).
+CARD_TEXT_KINDS = PRODUCER_NOTICE_DISPLAY_KINDS | frozenset({HIDDEN_DISPLAY_KIND})
 
 # Longer than any marker could plausibly be, even with stray punctuation.
 _MARKER_LENGTH_CAP = 64
@@ -338,7 +343,7 @@ def display_kind_for_event(event: Any) -> str | None:
 def _producer_card(event: Any) -> dict:
     metadata = getattr(event, "metadata", None) or {}
     text = metadata.get("display_text")
-    if (getattr(event, "internal", False) and metadata.get("display_kind") in PRODUCER_NOTICE_DISPLAY_KINDS
+    if (getattr(event, "internal", False) and metadata.get("display_kind") in CARD_TEXT_KINDS
             and isinstance(text, str) and text.strip()):
         return {"display_text": text}
     return {}
@@ -349,8 +354,14 @@ def _presentation(event: Any) -> dict:
     declared a background result, through what survives the admission rebuild: the turn origin it
     named (``TURN_ORIGINS``), its admission identity (``NOTICE_PRODUCERS``), or a Bot Chat delivery's
     stored ``presentation`` (cron). Every other internal event (API ingress, a peer DM, a plugin's
-    message, a goal, a webhook) runs a person's words: ``user``, so a missed producer never hides them."""
-    if display_kind_for_event(event) != INTERNAL_NOTIFICATION_DISPLAY_KIND:
+    message, a goal, a webhook) runs a person's words: ``user``, so a missed producer never hides them.
+    A hidden row (a liveness tick's wake, or a client-hidden prompt) declares nothing of itself: only
+    its producer's own ``notice`` keeps it producer bookkeeping; a client's hidden prompt stays untyped."""
+    kind = display_kind_for_event(event)
+    if kind == HIDDEN_DISPLAY_KIND:
+        declared = (getattr(event, "metadata", None) or {}).get(PRESENTATION_KEY)
+        return {PRESENTATION_KEY: NOTICE_PRESENTATION} if declared == NOTICE_PRESENTATION else {}
+    if kind != INTERNAL_NOTIFICATION_DISPLAY_KIND:
         return {}
     declared = (getattr(event, "metadata", None) or {}).get(PRESENTATION_KEY)
     turn_origin = getattr(event, "turn_origin", None)
@@ -395,9 +406,11 @@ def silence_allowed(
     """Keep existing exemptions; room opt-in additionally requires a healthy completed result.
 
     Marker recognition stays with the caller. Extra health restrictions apply only to the new
-    room permission, preserving the established internal/unaddressed semantics.
+    room permission, preserving the established internal/unaddressed semantics. A hidden row (a
+    liveness tick's wake) is never painted, so its turn may vanish on a bare silence marker as a
+    machinery turn does.
     """
-    if is_machinery_display_kind(display_kind) or reply_expected is False:
+    if is_machinery_display_kind(display_kind) or display_kind == HIDDEN_DISPLAY_KIND or reply_expected is False:
         return True
     return (allow_silence is True and isinstance(agent_result, dict)
             and not any(agent_result.get(k) for k in ("failed", "partial", "interrupted", "error"))

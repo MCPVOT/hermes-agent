@@ -109,6 +109,21 @@ async def test_display_kind_is_a_closed_producer_set(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_only_a_liveness_tick_card_may_name_the_hidden_kind():
+    """A tick's wake is the one producer card that is hidden; without its tick the kind stays refused."""
+    from gateway.session_automation import automation_display_metadata
+    receipt = 'Background Process Output after 1m: make test'
+    tick = {'display_kind': 'hidden', 'display_text': receipt, 'heartbeat_tick': {'output': 'x', 'omitted': 0}}
+    assert automation_display_metadata(tick) == {'display_kind': 'hidden', 'display_text': receipt}
+    stored = {'display_kind': 'hidden', 'display_text': receipt, 'tick': {'output': '', 'omitted': 0}}
+    assert automation_display_metadata(stored) == {'display_kind': 'hidden', 'display_text': receipt}
+    for bad in ({'display_kind': 'hidden', 'display_text': receipt},
+                {'display_kind': 'hidden', 'display_text': receipt, 'tick': 'not-a-tick'}):
+        with pytest.raises(AuthorityRefusal, match='invalid_params'):
+            automation_display_metadata(bad)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('category', ['result', 'diagnostic'])
 async def test_native_automation_category_roundtrip(tmp_path, monkeypatch, category):
     from gateway.session_ingress_context import native_callback, register_transport_home

@@ -414,13 +414,18 @@ _DISPLAY_TEXT_LIMIT = 2000
 
 
 def automation_display_metadata(metadata):
-    """Validate a producer's card (an async result, or a liveness tick's one-line receipt): both keys
-    or neither, kind from the closed producer set."""
+    """Validate a producer's card (an async result, or a liveness tick's hidden wake with its one-line
+    receipt): both keys or neither, kind from the closed producer set — plus the hidden kind, which
+    only a liveness tick's card may name (its tick rides beside it: ``heartbeat_tick`` on an event,
+    ``tick`` on the stored descriptor)."""
     if 'display_kind' not in metadata and 'display_text' not in metadata:
         return {}
     from gateway.response_filters import PRODUCER_CARD_KINDS
+    from session_rules.display_kinds import HIDDEN_DISPLAY_KIND
     kind, text = metadata.get('display_kind'), metadata.get('display_text')
-    if (kind not in PRODUCER_CARD_KINDS or not isinstance(text, str) or not text.strip()
+    hidden_wake = kind == HIDDEN_DISPLAY_KIND and any(
+        isinstance(metadata.get(key), dict) for key in ('heartbeat_tick', 'tick'))
+    if ((kind not in PRODUCER_CARD_KINDS and not hidden_wake) or not isinstance(text, str) or not text.strip()
             or len(text) > _DISPLAY_TEXT_LIMIT or (kind == 'plugin_card') != ('plugin_card' in metadata)):
         raise AuthorityRefusal('invalid_params')
     if kind != 'plugin_card':

@@ -15,6 +15,7 @@ from agent.compaction._scaffolding import HOOK_WAKE_PREFIX
 from agent.error_classifier_missing_model import names_missing_model
 from agent.subagents import config as delegate_tool_config
 from agent.subagents.receipts import receipt_lines
+from session_rules.display_kinds import HIDDEN_DISPLAY_KIND
 
 _DONE = ("completed", "success")
 _REASON_STATUS = {"lost": "marked lost because the process backend disappeared"}
@@ -569,7 +570,7 @@ WAKE_NOTICE_KINDS = {"hook_wake": WakeNoticeKind(_format_hook_wake, hook_wake_di
 OPT_IN_WAKE_TYPES = frozenset({"async_delegation", *(t for t, kind in WAKE_NOTICE_KINDS.items() if kind.opt_in)})
 
 
-HEARTBEAT_DISPLAY_KIND = "hidden"  # a wake, not a message: no surface paints the row
+HEARTBEAT_DISPLAY_KIND = HIDDEN_DISPLAY_KIND  # a wake, not a message: no surface paints the row
 HEARTBEAT_OUTPUT_CHARS = 2000
 
 

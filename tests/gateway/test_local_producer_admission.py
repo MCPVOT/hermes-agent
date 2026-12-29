@@ -158,7 +158,9 @@ def _tick_output(text):
 
 @pytest.mark.asyncio
 async def test_a_liveness_tick_is_admitted_into_the_session_that_started_the_process(gateway):
-    from gateway.session_automation import admission_display
+    from gateway.response_filters import display_kind_for_event, display_metadata_for_event
+    from gateway.session_authority import admission_row
+    from gateway.session_automation import admission_display, restore_local_automation
     from hermes_cli.gateway_tools_notify import _card
     sid = gateway.launch.session_id
 
@@ -167,11 +169,18 @@ async def test_a_liveness_tick_is_admitted_into_the_session_that_started_the_pro
     [turn] = gateway.turns
     assert (turn.chat, turn.text.startswith('[Background process proc_job heartbeat #1 ')) == (sid, True)
     # The claim's message.start card: the wake stays machinery, and an idle CLI opens the turn with a
-    # one-line receipt.
-    [row] = gateway.rows(gateway.primary, sid)
-    card = _card({'payload': admission_display(row.payload)})
+    # one-line receipt. The row is hidden (HEARTBEAT_DISPLAY_KIND, as the CLI and the TUI persist it —
+    # no surface paints it) and declares the producer's notice presentation.
+    [record] = gateway.rows(gateway.primary, sid)
+    row = admission_row(record)
+    card = _card({'payload': admission_display(row['payload'])})
     assert card is not None and (card['display_kind'], card['display_text']) == (
-        'internal_notification', 'Background Process Output after 1m: make test')
+        'hidden', 'Background Process Output after 1m: make test')
+    assert row['payload']['local_automation_v1']['presentation'] == 'notice'
+    restored = restore_local_automation(gateway.primary, gateway.launch, row)
+    assert display_kind_for_event(restored) == 'hidden'
+    assert display_metadata_for_event(restored) == {
+        'display_text': 'Background Process Output after 1m: make test', 'presentation': 'notice'}
 
 
 @pytest.mark.asyncio

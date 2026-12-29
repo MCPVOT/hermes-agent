@@ -10,6 +10,11 @@ import json
 
 # The persisted user-row kind of a self-injected MessageEvent(internal=True) turn.
 INTERNAL_NOTIFICATION_DISPLAY_KIND = "internal_notification"
+# The persisted user-row kind of a wake-only turn no surface paints (a liveness tick): the CLI, the
+# TUI and a gateway-hosted local session all persist it hidden, with the receipt on the card. It is
+# not a machinery kind (a client-hidden prompt stays a real user turn), so a producer may name it
+# only on a tick's card.
+HIDDEN_DISPLAY_KIND = "hidden"
 # Async-result cards the in-process TUI persisted: a producer's internal event naming one (with a
 # display_text) persists as that row kind instead of internal_notification.
 PRODUCER_NOTICE_DISPLAY_KINDS = frozenset({"process_complete", "async_delegation_complete"})
