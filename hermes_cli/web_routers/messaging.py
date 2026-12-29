@@ -159,6 +159,34 @@ def _require_platform(platform_id: str) -> dict[str, Any]:
     return entry
 
 
+def _scoped_plugin_connected(platform_id: str, plat_cfg: dict[str, Any]) -> Optional[bool]:
+    """The profile plugin's own "is this profile configured?" verdict from its saved block alone, or
+    None when the platform has no plugin entry (the caller then keeps its .env-based verdict).
+
+    The profile-scoped arm may not call ``load_gateway_config()``: that load reads the dashboard
+    process's env and the ROOT ``.env`` and would report root credentials as the profile's. The
+    target profile's plugin entry is already in the registry (the catalog build in this scope
+    materialised it), and the plugin's check reads its own storage through ``get_hermes_home()``,
+    which resolves to this profile. Same precedence as ``GatewayConfig._is_platform_connected``.
+    """
+    from gateway.platform_registry import platform_registry
+    entry = platform_registry.get(platform_id)
+    if entry is None or (entry.config_connected_fn is None and entry.is_connected is None
+                         and entry.validate_config is None):
+        return None
+    try:
+        from gateway.config import PlatformConfig
+        config = PlatformConfig.from_dict(dict(plat_cfg))
+        if entry.config_connected_fn is not None:
+            return bool(entry.config_connected_fn(config))
+        if config.token or config.api_key:
+            return True
+        check = entry.is_connected if entry.is_connected is not None else entry.validate_config
+        return True if check is None else bool(check(config))
+    except Exception:  # health: allow BLE001 -- one plugin's bad check must not blank the page
+        return False
+
+
 def _platform_enablement(
     platform_id: str, entry: dict[str, Any], env_on_disk: dict[str, str], scoped: bool,
     source_keys: Collection[str] = (), read_config: Optional[Callable[[], Any]] = None,
@@ -179,6 +207,14 @@ def _platform_enablement(
             if status is not None:
                 enabled, configured = status  # token-free built-in: nothing to judge but the gateway's verdict
             else:
+                if required and not configured:
+                    # A plugin may hold its own credentials (app pairing, its data dir) instead of the
+                    # profile's .env, while its manifest still declares required_env: ask the plugin
+                    # the way the unscoped arm does (#179455). The env verdict stays first, so a
+                    # profile whose own .env satisfies the manifest is unchanged.
+                    connected = _scoped_plugin_connected(platform_id, plat_cfg)
+                    if connected is not None:
+                        configured = connected
                 # Setup writes credentials without a platforms entry; explicit disable wins.
                 raw_enabled = plat_cfg.get("enabled")
                 enabled = False if raw_enabled is False else bool(raw_enabled) or configured
