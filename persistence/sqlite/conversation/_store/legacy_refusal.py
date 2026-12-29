@@ -227,7 +227,23 @@ def _write_txn(conn):
 
 
 def _pending(conn) -> list[str]:
-    return json.loads(_meta(conn, _PENDING) or "[]")
+    """The chat ids a repair already queued and has not reached yet.
+
+    A stored value that does not decode, or is not a list of session-id strings, reads as no queue
+    after a WARNING naming the key: the one-time repair then scans afresh and rewrites the row
+    instead of raising out of every store open and retrying the same failure forever (#178950).
+    """
+    raw = _meta(conn, _PENDING)
+    if not raw:
+        return []
+    try:
+        pending = json.loads(raw)
+    except (TypeError, ValueError):
+        pending = None
+    if not isinstance(pending, list) or not all(isinstance(sid, str) and sid for sid in pending):
+        logger.warning("Ignoring corrupt %s %r; queueing a fresh scan", _PENDING, raw)
+        return []
+    return pending
 
 
 def repair_legacy_refused_turns(holder, conn) -> dict[str, int]:

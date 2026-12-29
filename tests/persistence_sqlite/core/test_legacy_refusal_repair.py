@@ -9,9 +9,12 @@ refused rows, and leaves alone every chat it cannot prove locked.
 """
 import json
 
+import pytest
+
 from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND
 from persistence.conversation.messages import ConversationRequest, TranscriptView
-from persistence.sqlite.conversation._store.legacy_refusal import LEGACY_REFUSAL_REPAIR_DONE
+from persistence.sqlite.conversation._store.legacy_refusal import (
+    LEGACY_REFUSAL_REPAIR_DONE, repair_legacy_refused_turns)
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, session_row
@@ -235,5 +238,56 @@ def test_rotated_refusal_is_left_alone_and_other_failures_stay_in_the_context(tm
         assert _model(db, "mixed") == [
             ("user", "hello"), ("assistant", "hi"), ("user", "a slow ask"), ("assistant", _BOUNDARY)]
         assert session_row(db, "mixed")["message_count"] == 4
+    finally:
+        db.close()
+
+
+def _corrupt_pending(db, value):
+    """Write a damaged ``legacy_refusal_repair_pending`` row into a store the repair has not finished."""
+    _raw(db, "INSERT INTO state_meta (key, value) VALUES (?, ?) "
+             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+         ("legacy_refusal_repair_pending", value))
+
+
+def _legacy_store_with_damaged_pending(tmp_path, value):
+    db = _open(tmp_path)
+    seed_session(db, "locked", "cli")
+    _refused_turn(db, "locked", "the blocked ask")
+    _raw(db, "DELETE FROM state_meta WHERE key = ?", (LEGACY_REFUSAL_REPAIR_DONE,))
+    _corrupt_pending(db, value)
+    db.close()
+
+
+@pytest.mark.parametrize("value", ["{bad", "{}", "5", '"x"', '["ok", 7]'])
+def test_a_damaged_pending_queue_row_does_not_block_the_repair(tmp_path, value):
+    """Regression for #178950: a corrupt or wrong-shaped pending queue reads as no queue, so the
+    one-time repair still scans the locked chat, writes its done marker and clears the bad row."""
+    _legacy_store_with_damaged_pending(tmp_path, value)
+
+    db = _open(tmp_path)
+    try:
+        assert _model(db, "locked") == []
+        assert db.state_meta.get(LEGACY_REFUSAL_REPAIR_DONE) == "1"
+        assert db.state_meta.get("legacy_refusal_repair_pending") is None
+    finally:
+        db.close()
+
+
+def test_a_corrupt_pending_queue_is_ignored_by_a_direct_repair_pass(tmp_path, caplog):
+    """The raw pass raises ``JSONDecodeError`` on base; it now logs the damaged key and repairs."""
+    db = _open(tmp_path)
+    try:
+        seed_session(db, "locked", "cli")
+        _refused_turn(db, "locked", "the blocked ask")
+        _raw(db, "DELETE FROM state_meta WHERE key = ?", (LEGACY_REFUSAL_REPAIR_DONE,))
+        _corrupt_pending(db, "{bad")
+        holder = raw_holder(db)
+        with caplog.at_level("WARNING"):
+            counts = repair_legacy_refused_turns(holder, holder._conn)
+        assert counts["repaired"] == 1
+        assert "legacy_refusal_repair_pending" in caplog.text
+        assert db.state_meta.get(LEGACY_REFUSAL_REPAIR_DONE) == "1"
+        assert db.state_meta.get("legacy_refusal_repair_pending") is None
+        assert _model(db, "locked") == []
     finally:
         db.close()
