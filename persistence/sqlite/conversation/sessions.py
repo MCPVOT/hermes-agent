@@ -4,6 +4,7 @@ mapped to the contract's records."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from contextlib import contextmanager
@@ -70,6 +71,8 @@ from ._store.retirement import create_conflict
 
 __all__ = ["SQLiteSessionRepository", "session_record"]
 
+logger = logging.getLogger("hermes_state")
+
 # The fork markers a child carries in ``model_config``, in the order the first non-blank one names its kind.
 _MARKERS = (
     ("_delegate_from", SessionLineageKind.DELEGATE),
@@ -119,6 +122,16 @@ def _json_value(text: Any) -> Any:
         return None
 
 
+def _int_cell(value: Any, *, field: str, session_id: Any) -> int:
+    """An int-coerced column cell: a number or numeric string coerced, anything else its unset default
+    ``0`` after a WARNING naming the row (one damaged cell degrades instead of failing the page)."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Ignoring corrupt %s %r on session %s", field, value, session_id)
+        return 0
+
+
 def _tool_pin(text: Any) -> Any:
     """The decoded ``tools[]`` pin; ``None`` for an unresolved content hash."""
     return None if isinstance(text, str) and _PROMPT_HASH.fullmatch(text) else _json_value(text)
@@ -141,6 +154,9 @@ def _listed(values: Optional[Sequence[str]]) -> Optional[list[str]]:
 def session_record(row: Mapping[str, Any]) -> SessionRecord:
     """The record of one legacy session dict (``get_session`` and the listing rows; a compact row lacks the prompt
     columns)."""
+    def int_cell(name: str) -> int:
+        return _int_cell(row.get(name), field=name, session_id=row["id"])
+
     config = _parse_model_config(row.get("model_config"))
     kind, origin_id = SessionLineageKind.NONE, None
     for key, marker_kind in _MARKERS:
@@ -193,7 +209,7 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         cwd=row.get("cwd"),
         git_branch=row.get("git_branch"),
         git_repo_root=row.get("git_repo_root"),
-        git_metadata_generation=int(row.get("git_metadata_generation") or 0),
+        git_metadata_generation=int_cell("git_metadata_generation"),
         title=row.get("title"),
         title_source=_TITLE_SOURCES.get(row.get("title_source")),
         last_activity_at=row.get("last_activity_at"),
@@ -205,22 +221,22 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         handoff_error=row.get("handoff_error"),
         compression_failure_cooldown_until=row.get("compression_failure_cooldown_until"),
         compression_failure_error=row.get("compression_failure_error"),
-        compression_fallback_streak=int(row.get("compression_fallback_streak") or 0),
-        compression_ineffective_count=int(row.get("compression_ineffective_count") or 0),
+        compression_fallback_streak=int_cell("compression_fallback_streak"),
+        compression_ineffective_count=int_cell("compression_ineffective_count"),
         compression_recovery_deadline=row.get("compression_recovery_deadline"),
-        compression_overload_streak=int(row.get("compression_overload_streak") or 0),
+        compression_overload_streak=int_cell("compression_overload_streak"),
         profile_name=row.get("profile_name"),
         transport_profile=row.get("transport_profile"),
-        rewind_count=int(row.get("rewind_count") or 0),
+        rewind_count=int_cell("rewind_count"),
         archived=bool(row.get("archived")),
         auto_archived=bool(row.get("auto_archived")),
         pinned=bool(row.get("pinned")),
         hidden=bool(row.get("hidden")),
         last_read_at=row.get("last_read_at"),
         tool_pin=_tool_pin(row.get("tool_names")),
-        transcript_revision=int(row.get("transcript_revision") or 0),
-        runtime_revision=int(row.get("runtime_revision") or 0),
-        runtime_generation=int(row.get("runtime_generation") or 0),
+        transcript_revision=int_cell("transcript_revision"),
+        runtime_revision=int_cell("runtime_revision"),
+        runtime_generation=int_cell("runtime_generation"),
         lineage_origin_id=origin_id,
         model_config_corrupt=is_corrupt_model_config(row.get("model_config")),
         model_config_json=row.get("model_config"),
@@ -1158,16 +1174,19 @@ class SQLiteSessionRepository:
         by_session: dict[SessionId, list[PendingAdmissionRef]] = {}
         for row in pending:
             by_session.setdefault(SessionId(row['target_session_id']), []).append(
-                PendingAdmissionRef(admission_id=row['admission_id'], seq=int(row['seq']), status=row['status'],
-                                    started_at=row['started_at']))
+                PendingAdmissionRef(admission_id=row['admission_id'],
+                                    seq=_int_cell(row['seq'], field='seq', session_id=row['target_session_id']),
+                                    status=row['status'], started_at=row['started_at']))
         return LiveListingFacts(
             rows={
                 SessionId(row['id']): LiveListingRow(
                     id=SessionId(row['id']), source=row['source'] or '', title=row['title'],
                     started_at=float(row['started_at'] or 0.0), ended_at=row['ended_at'],
                     message_count=row['message_count'], model=row['model'], hidden=bool(row['hidden']),
-                    archived=bool(row['archived']), runtime_revision=int(row['runtime_revision'] or 0),
-                    runtime_generation=int(row['runtime_generation'] or 0), target_ended_at=row['target_ended_at'],
+                    archived=bool(row['archived']),
+                    runtime_revision=_int_cell(row['runtime_revision'], field='runtime_revision', session_id=row['id']),
+                    runtime_generation=_int_cell(row['runtime_generation'], field='runtime_generation', session_id=row['id']),
+                    target_ended_at=row['target_ended_at'],
                 )
                 for row in rows
             },
