@@ -306,3 +306,19 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+@pytest.mark.parametrize("kind", ["worker_result", "worker_bound"])
+def test_a_null_event_payload_is_no_evidence_not_a_sweep_abort(board, kind):
+    """``task_events.payload`` is nullable (an ``edited`` event writes NULL), and the crash sweep
+    reads the run's newest ``worker_result`` and ``worker_bound`` payloads. A NULL payload must read
+    as no evidence, like malformed JSON: the card is still booked crashed instead of a TypeError
+    rolling back the whole sweep's transaction for every other card."""
+    run_id = board.running("t_null", claim_expires_in=900, heartbeat_age=30)
+    board.conn.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES ('t_null', ?, ?, NULL, ?)",
+        (run_id, kind, NOW))
+    board.conn.commit()
+    board.tick()
+    row, run = board.state("t_null"), board.run(run_id)
+    assert (row["status"], run["outcome"]) == ("ready", "crashed")
