@@ -455,6 +455,80 @@ class TestDispatchDefersToGatewayAuthorization(unittest.TestCase):
             with self.subTest(label):
                 self.assertEqual(self._reached_gateway(**kwargs), [])
 
+    def _sender_accepted_records(self, env, *, sender=None, authenticated=True, granted=False):
+        """_sender_accepted verdict plus the adapter log records for one sender.
+
+        ``granted`` is the gateway authorization verdict the wired check returns.
+        """
+        import logging
+
+        from gateway.config import PlatformConfig
+        from plugins.platforms.email.adapter import EmailAdapter
+
+        adapter = EmailAdapter(PlatformConfig(enabled=True, extra={}))
+        adapter.set_authorization_check(lambda *a, **k: granted)
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        log = logging.getLogger("plugins.platforms.email.adapter")
+        previous_level, previous_disabled = log.level, log.disabled
+        log.setLevel(logging.INFO)
+        log.disabled = False
+        log.addHandler(handler)
+
+        try:
+            with patch.dict(os.environ, {"EMAIL_ADDRESS": "hermes@test.com", "EMAIL_PASSWORD": "secret",
+                                         "EMAIL_IMAP_HOST": "imap.test.com", "EMAIL_SMTP_HOST": "smtp.test.com",
+                                         **(env or {})}):
+                accepted = adapter._sender_accepted(sender or self.STRANGER, {
+                    "sender_authenticated": authenticated, "auth_reason": "dmarc=pass"})
+        finally:
+            log.removeHandler(handler)
+            log.setLevel(previous_level)
+            log.disabled = previous_disabled
+        return accepted, records
+
+    def test_an_unauthorized_sender_drop_is_observable_at_info_by_hash_only(self):
+        """#178925: gateway.log runs at INFO, so a dropped sender is logged there — by hash, never the raw address."""
+        import logging
+
+        from gateway.platforms.helpers import hash_for_log
+
+        accepted, records = self._sender_accepted_records({"EMAIL_ALLOWED_USERS": "boss@example.com"})
+
+        self.assertFalse(accepted)
+        drops = [r.getMessage() for r in records
+                 if r.levelno == logging.INFO and "Dropping unauthorized sender" in r.getMessage()]
+        self.assertEqual(len(drops), 1, [r.getMessage() for r in records])
+        self.assertIn(hash_for_log(self.STRANGER), drops[0])
+        self.assertNotIn(self.STRANGER, drops[0])
+
+    def test_a_bare_local_part_allowlist_drop_is_observable_at_info_by_hash_only(self):
+        """A bare allowlist entry never admits alice@<any domain>; the drop is visible at INFO, by hash."""
+        import logging
+
+        from gateway.platforms.helpers import hash_for_log
+
+        accepted, records = self._sender_accepted_records({"EMAIL_ALLOWED_USERS": "stranger"})
+
+        self.assertFalse(accepted)
+        drops = [r.getMessage() for r in records
+                 if r.levelno == logging.INFO and "local part alone" in r.getMessage()]
+        self.assertEqual(len(drops), 1, [r.getMessage() for r in records])
+        self.assertIn(hash_for_log(self.STRANGER), drops[0])
+        self.assertNotIn(self.STRANGER, drops[0])
+
+    def test_a_forged_stranger_under_open_access_stays_debug_only(self):
+        """Open access grants a stranger, so a forged From: drop stays at DEBUG (no INFO drop line)."""
+        import logging
+
+        accepted, records = self._sender_accepted_records({"EMAIL_ALLOW_ALL_USERS": "true"}, authenticated=False,
+                                                           granted=True)
+
+        self.assertFalse(accepted)
+        self.assertEqual([r.getMessage() for r in records
+                          if r.levelno >= logging.INFO and "Dropping" in r.getMessage()], [])
+
 
 class TestThreadContext(unittest.TestCase):
     """Test email reply threading logic."""

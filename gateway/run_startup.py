@@ -1222,76 +1222,81 @@ class GatewayStartupMixin(GatewayStartupWarmupMixin):
         _multiplex_skipped_platforms: list[Platform] = []
         _pending_connects = []  # (platform, platform_config, adapter); connected concurrently later
         from gateway.run_sessions_only import runner_sessions_only
+        from gateway.run_platform_reconcile import primary_adapter_scope
         if runner_sessions_only(self):  # gateway run --sessions-only: no messaging bot wakes
             return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
-        for platform, platform_config in self.config.platforms.items():
-            if await self._abort_startup_if_shutdown_requested():
-                return True, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
-            if not platform_config.enabled:
-                continue
-            # Multiplex: a platform enabled in the shared config.yaml may hold its token only in a
-            # secondary profile's .env; an empty primary would queue a reconnect loop that never heals
-            # (#64674). Secondary profiles still start their own adapters under _profile_runtime_scope
-            # with the real token -- skip the empty primary instead of failing loudly.
-            if not self._primary_platform_wanted(platform, platform_config):
-                logger.info(
-                    "Skipping %s on default profile: no bot credential in this "
-                    "profile's secrets. Secondary multiplexed profiles that "
-                    "provide the token will still connect.", platform.value,
-                )
-                _multiplex_skipped_platforms.append(platform)
-                continue
-            enabled_platform_count += 1
-            build_print = await asyncio.to_thread(self._primary_build_print, platform, platform_config)
-            adapter = await self._prepare_primary_adapter(platform, platform_config, build_print, defer_install=True)
-            if adapter:
-                _pending_connects.append((platform, platform_config, adapter))
+        async with primary_adapter_scope(self):  # the launch profile's scope under multiplex (#178925)
+            for platform, platform_config in self.config.platforms.items():
+                if await self._abort_startup_if_shutdown_requested():
+                    return True, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
+                if not platform_config.enabled:
+                    continue
+                # Multiplex: a platform enabled in the shared config.yaml may hold its token only in a
+                # secondary profile's .env; an empty primary would queue a reconnect loop that never heals
+                # (#64674). Secondary profiles still start their own adapters under _profile_runtime_scope
+                # with the real token -- skip the empty primary instead of failing loudly.
+                if not self._primary_platform_wanted(platform, platform_config):
+                    logger.info(
+                        "Skipping %s on default profile: no bot credential in this "
+                        "profile's secrets. Secondary multiplexed profiles that "
+                        "provide the token will still connect.", platform.value,
+                    )
+                    _multiplex_skipped_platforms.append(platform)
+                    continue
+                enabled_platform_count += 1
+                build_print = await asyncio.to_thread(self._primary_build_print, platform, platform_config)
+                adapter = await self._prepare_primary_adapter(platform, platform_config, build_print, defer_install=True)
+                if adapter:
+                    _pending_connects.append((platform, platform_config, adapter))
         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
 
     async def _start_connect_pending(self, _pending_connects: list) -> Optional[list]:
         """Connect the pre-filtered adapters concurrently. Returns the raw per-platform results, or
         None when a restart/shutdown aborted startup mid-connect (adapters already torn down)."""
-        async def _connect_one_startup(p, p_cfg, adp):
-            """Connect a single platform; never let one block the others (#83791)."""
-            if await self._abort_startup_if_shutdown_requested(adp, p):
-                return (p, adp, p_cfg, "aborted", None)
-            logger.info("Connecting to %s...", p.value)
-            self._update_platform_runtime_status(
-                p.value, platform_state="connecting", error_code=None, error_message=None,
-            )
-            try:
-                ok = await self._connect_initial_adapter_with_timeout(adp, p)
-            except Exception as _exc:
-                return (p, adp, p_cfg, "exception", _exc)
-            return (p, adp, p_cfg, "ok" if ok else "failed", None)
+        from gateway.run_platform_reconcile import primary_adapter_scope
 
-        if not _pending_connects:
-            return []
-        # Abort-aware concurrent wait: a restart/shutdown mid-connect cancels pending connects, tears down
-        # completed ones, and aborts startup.
-        _task_map = {
-            asyncio.ensure_future(_connect_one_startup(p, c, a)): (p, c, a) for (p, c, a) in _pending_connects
-        }
-        _pending_tasks = set(_task_map)
-        while _pending_tasks:
-            _done, _pending_tasks = await asyncio.wait(_pending_tasks, timeout=0.05)
-            if _pending_tasks and self._startup_should_abort():
-                break
-        else:
-            return [_t.exception() or _t.result() for _t in _task_map]
-        # Settle in-flight connects FIRST so a completed adapter's disconnect cannot unblock a sibling.
-        for _t in _pending_tasks:
-            _t.cancel()
-        await asyncio.gather(*_pending_tasks, return_exceptions=True)
-        # Then tear down adapters whose connect succeeded — never registered, so stop() won't reach them.
-        _connected_ok = [
-            _t for _t in _task_map
-            if _t not in _pending_tasks and not _t.cancelled() and _t.exception() is None and _t.result()[3] == "ok"
-        ]
-        for _t in [*_pending_tasks, *_connected_ok]:
-            await self._startup_teardown_adapter(_task_map[_t][2], _task_map[_t][0])
-        await self._abort_startup_if_shutdown_requested()
-        return None
+        async with primary_adapter_scope(self):  # the launch profile's scope under multiplex (#178925)
+            async def _connect_one_startup(p, p_cfg, adp):
+                """Connect a single platform; never let one block the others (#83791)."""
+                if await self._abort_startup_if_shutdown_requested(adp, p):
+                    return (p, adp, p_cfg, "aborted", None)
+                logger.info("Connecting to %s...", p.value)
+                self._update_platform_runtime_status(
+                    p.value, platform_state="connecting", error_code=None, error_message=None,
+                )
+                try:
+                    ok = await self._connect_initial_adapter_with_timeout(adp, p)
+                except Exception as _exc:
+                    return (p, adp, p_cfg, "exception", _exc)
+                return (p, adp, p_cfg, "ok" if ok else "failed", None)
+
+            if not _pending_connects:
+                return []
+            # Abort-aware concurrent wait: a restart/shutdown mid-connect cancels pending connects, tears down
+            # completed ones, and aborts startup.
+            _task_map = {
+                asyncio.ensure_future(_connect_one_startup(p, c, a)): (p, c, a) for (p, c, a) in _pending_connects
+            }
+            _pending_tasks = set(_task_map)
+            while _pending_tasks:
+                _done, _pending_tasks = await asyncio.wait(_pending_tasks, timeout=0.05)
+                if _pending_tasks and self._startup_should_abort():
+                    break
+            else:
+                return [_t.exception() or _t.result() for _t in _task_map]
+            # Settle in-flight connects FIRST so a completed adapter's disconnect cannot unblock a sibling.
+            for _t in _pending_tasks:
+                _t.cancel()
+            await asyncio.gather(*_pending_tasks, return_exceptions=True)
+            # Then tear down adapters whose connect succeeded — never registered, so stop() won't reach them.
+            _connected_ok = [
+                _t for _t in _task_map
+                if _t not in _pending_tasks and not _t.cancelled() and _t.exception() is None and _t.result()[3] == "ok"
+            ]
+            for _t in [*_pending_tasks, *_connected_ok]:
+                await self._startup_teardown_adapter(_task_map[_t][2], _task_map[_t][0])
+            await self._abort_startup_if_shutdown_requested()
+            return None
 
     def _startup_queue_transient_failure(
         self, platform, adapter, platform_config, message: str, startup_retryable_errors: list

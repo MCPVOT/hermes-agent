@@ -750,6 +750,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     discount_suspended_wait(self._failed_platforms.values(), step_from, 1)
             return True
 
+        from gateway.run_platform_reconcile import primary_adapter_scope
+
         started = time.monotonic()
         await asyncio.sleep(10)  # initial delay — let startup finish
         discount_suspended_wait(self._failed_platforms.values(), started, 10)  # startup-queued entries
@@ -762,7 +764,10 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             for platform in list(self._failed_platforms.keys()):
                 if not self._running:
                     return
-                await self._reconnect_failed_platform(platform, now)
+                # The rebuild is the primary adapter's own lifecycle: in the launch profile's scope
+                # under multiplex, so the reconnected adapter's tasks inherit it (#178925).
+                async with primary_adapter_scope(self):
+                    await self._reconnect_failed_platform(platform, now)
             idle_from = time.monotonic()
             if not await _idle(10):  # re-check every 10 seconds
                 return

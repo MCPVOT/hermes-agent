@@ -846,7 +846,8 @@ class EmailAdapter(BasePlatformAdapter):
         elif sender_addr.split("@", 1)[0] in listed:
             # The gateway's check also matches an address by its bare local part (#119446), so an entry like "alice"
             # would admit, or pair, alice@<any domain>; the domain is the sender's to choose.
-            logger.debug("[Email] Dropping sender whose local part alone matches an allowlist entry: %s", sender_addr)
+            logger.info("[Email] Dropping sender whose local part alone matches an allowlist entry: %s", hash_for_log(sender_addr))
+            logger.debug("[Email] Bare-local-part allowlist match for sender: %s", sender_addr)
             return False
         else:
             # Approved pairings grant access too, and only the gateway's own check sees them. Its verdict also decides
@@ -856,7 +857,10 @@ class EmailAdapter(BasePlatformAdapter):
         # Drop senders the gateway would neither authorize nor answer (pair/decline) before a MessageEvent (and thread
         # context) exists — otherwise a dispatch/authorization race can send a reply even though the handler returned None.
         if not granted and not self._answers_unknown_senders():
-            logger.debug("[Email] Dropping unauthorized sender at dispatch (unknown senders are ignored): %s", sender_addr)
+            # INFO, by hash: a dropped sender must be visible in gateway.log (INFO), which it was not when this
+            # line was debug-only (a container whose allowlist was invisible dropped every sender silently, #178925).
+            logger.info("[Email] Dropping unauthorized sender at dispatch (unknown senders are ignored): %s", hash_for_log(sender_addr))
+            logger.debug("[Email] Unauthorized sender at dispatch: %s", sender_addr)
             return False
         # Reject spoofed senders (GHSA-rxqh-5572-8m77): every grant keys on the attacker-controlled From:, and a pairing
         # code or decline is mailed back to it; fail-closed. Open access is no exception: the session and every reply

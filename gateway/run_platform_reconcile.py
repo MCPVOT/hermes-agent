@@ -469,6 +469,25 @@ class PlatformChangeLedger:
             self._latest.pop(profile, None)
 
 
+def primary_adapter_scope(runner: Any):
+    """The default profile's runtime scope for the primary adapter's own lifecycle.
+
+    Under multiplex the launch profile is a tenant like any other, so its adapter is built,
+    connected and rebuilt inside its own secret scope exactly as a secondary profile's is
+    (``_prepare_one_profile_platform``, ``_hot_start_primary_platforms``). An adapter's own
+    background tasks — the email poll loop, discord's gateway tasks — inherit the Context at task
+    creation; built unscoped they read ``os.environ`` through ``get_scoped_secret``'s fail-closed
+    fallback, and a container whose compose file injects no ``.env`` values leaves that empty
+    (#178925: EMAIL_ALLOWED_USERS read as empty and every allowlisted sender was dropped).
+    ``nullcontext`` when not multiplexing: single-profile hosts keep the ambient ``os.environ``.
+    """
+    if not getattr(getattr(runner, "config", None), "multiplex_profiles", False):
+        return contextlib.nullcontext()
+    from gateway.run import _async_profile_runtime_scope
+    from hermes_constants import get_default_hermes_root
+    return _async_profile_runtime_scope(Path(get_default_hermes_root()))
+
+
 class GatewayPlatformReconcileMixin:
     """Per-profile platform adapter reconcile (primary and multiplexed secondaries)."""
 
@@ -953,13 +972,10 @@ class GatewayPlatformReconcileMixin:
         the whole create/connect runs in the default profile's scope: its adapters read their secrets
         there, and ``os.environ`` still holds the boot-time values. *deps_verdicts* reach these adapter
         builds only (see :meth:`_create_adapter_off_loop_deps`)."""
-        from contextlib import nullcontext
-        from gateway.run import _async_profile_runtime_scope, _dispose_unused_adapter
-        scope = (_async_profile_runtime_scope(self._primary_platform_home()) if self._multiplex_on()
-                 else nullcontext())
+        from gateway.run import _dispose_unused_adapter
         primary = getattr(self, "_primary_profile_name", None) or "default"
         holder = object()  # this start's hold on the bots it checked, until they publish or fail
-        async with scope:
+        async with primary_adapter_scope(self):
             pending = []
             try:
                 for platform, platform_config, build_print in items:
