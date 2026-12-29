@@ -234,6 +234,52 @@ model:
         assert _main_model_supports_vision("nonexistent-provider", "nonexistent-model") is True
 
 
+class TestAutoPrefersVisionCapableActiveModel:
+    """'auto' vision routing uses the active chat model when it is known to accept images.
+
+    The provider's dedicated vision default (e.g. Z.AI's glm-5.3-flash) is only the fallback
+    for a text-only (or unknown) active model.
+    """
+
+    def test_vision_capable_active_model_beats_provider_default(self, isolated_home, monkeypatch):
+        _write_config(isolated_home, "model:\n  provider: zai\n  default: glm-5.3\n")
+        monkeypatch.setenv("GLM_API_KEY", "sk-zai-test")
+        _seed_models_dev(monkeypatch, {"zai": {"id": "zai", "models": {
+            "glm-5.3": {"id": "glm-5.3", "attachment": True,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]}},
+            "glm-5.3-flash": {"id": "glm-5.3-flash", "attachment": True,
+                              "modalities": {"input": ["text", "image"], "output": ["text"]}},
+        }}})
+        _fresh_modules()
+
+        from agent.auxiliary_client import resolve_vision_provider_client
+        prov, client, model = resolve_vision_provider_client(main_runtime={
+            "provider": "zai", "model": "glm-5.3", "base_url": "https://api.z.ai/api/coding/paas/v4",
+            "api_key": "sk-zai-test", "api_mode": "chat_completions",
+        })
+        assert client is not None
+        assert (prov, model) == ("zai", "glm-5.3")
+
+    def test_text_only_active_model_still_uses_provider_default(self, isolated_home, monkeypatch):
+        _write_config(isolated_home, "model:\n  provider: zai\n  default: glm-5\n")
+        monkeypatch.setenv("GLM_API_KEY", "sk-zai-test")
+        _seed_models_dev(monkeypatch, {"zai": {"id": "zai", "models": {
+            "glm-5": {"id": "glm-5", "attachment": False,
+                      "modalities": {"input": ["text"], "output": ["text"]}},
+            "glm-5.3-flash": {"id": "glm-5.3-flash", "attachment": True,
+                              "modalities": {"input": ["text", "image"], "output": ["text"]}},
+        }}})
+        _fresh_modules()
+
+        from agent.auxiliary_client import resolve_vision_provider_client
+        prov, client, model = resolve_vision_provider_client(main_runtime={
+            "provider": "zai", "model": "glm-5", "base_url": "https://api.z.ai/api/coding/paas/v4",
+            "api_key": "sk-zai-test", "api_mode": "chat_completions",
+        })
+        assert client is not None
+        assert (prov, model) == ("zai", "glm-5.3-flash")
+
+
 # ---------------------------------------------------------------------------
 # Fix 3: check_vision_requirements gating
 # ---------------------------------------------------------------------------

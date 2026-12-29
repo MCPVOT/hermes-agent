@@ -5201,17 +5201,22 @@ def get_text_auxiliary_client(task: str = "", *, main_runtime: Optional[dict[str
 _VISION_AUTO_PROVIDER_ORDER = ("openrouter", "nous", "deepinfra")
 
 
-def _main_model_supports_vision(provider: str, model: Optional[str]) -> bool:
-    """True when ``provider``/``model`` is known to accept image input; unknown capability → True (attempt the call)."""
+def _main_model_vision_capability(provider: str, model: Optional[str]) -> Optional[bool]:
+    """Tri-state vision capability of ``provider``/``model``: True/False when the catalog knows, None when unknown."""
     try:
         from agent.image_routing import _lookup_supports_vision
         from hermes_cli.config import load_config_readonly
     except ImportError:
-        return True
+        return None
     try:
-        supports = _lookup_supports_vision(provider, model, load_config_readonly())
+        return _lookup_supports_vision(provider, model, load_config_readonly())
     except Exception:  # pragma: no cover - defensive
-        return True
+        return None
+
+
+def _main_model_supports_vision(provider: str, model: Optional[str]) -> bool:
+    """True when ``provider``/``model`` is known to accept image input; unknown capability → True (attempt the call)."""
+    supports = _main_model_vision_capability(provider, model)
     return True if supports is None else bool(supports)
 
 
@@ -5285,10 +5290,15 @@ def _vision_main_provider_client(
     resolved_api_mode: Optional[str],
 ) -> tuple[Optional[Any], Optional[str]]:
     """Auto-detect step 1: try the main provider; (None, None) falls through to the aggregator chain."""
-    # A provider vision default (static override or catalog discovery) is a *known* multimodal
-    # model; the pinned chat model usually isn't, so only fall back to it when no default exists.
+    # 'auto' prefers the active chat model: when the model the user is actually chatting with is
+    # known to accept images, route the image to it. The provider's dedicated vision default
+    # (static override or catalog discovery) is the fallback for a text-only or unknown chat
+    # model, since a provider default is a *known* multimodal model.
     provider_vision_default = _resolve_provider_vision_default(main_provider)
-    vision_model = provider_vision_default or main_model
+    if provider_vision_default and _main_model_vision_capability(main_provider, main_model) is True:
+        vision_model = main_model
+    else:
+        vision_model = provider_vision_default or main_model
     if main_provider == "nous":
         # Nous picks its vision model from Portal tier-aware slots inside _try_nous(vision=True);
         # passing the chat model would override that and 404. Only auxiliary.vision.model may.
