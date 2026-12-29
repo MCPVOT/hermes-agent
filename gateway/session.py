@@ -31,6 +31,19 @@ from session_keys import profile_from_session_key_namespace
 
 logger = logging.getLogger(__name__)
 
+# The stand-in sender a cron delivery stamps on a session it seeds with no human present
+# (``cron.scheduler_delivery._seed_cron_thread_session``, user_id="system:cron" / user_name="Cron").
+# No allowlist admits it: it marks a route nothing human has spoken on yet.
+_CRON_STAND_IN_USER_ID = "system:cron"
+
+
+def _replaces_cron_stand_in(origin, source) -> bool:
+    """Whether an inbound turn may replace *origin*: a cron-seeded stand-in with no human identity,
+    answered by a sender that carries one (the reply already passed the gateway's authorization)."""
+    return (getattr(origin, "user_id", None) == _CRON_STAND_IN_USER_ID
+            and bool(getattr(source, "user_id", None))
+            and source.user_id != _CRON_STAND_IN_USER_ID)
+
 
 # -- PII redaction helpers --------------------------------------------------------------------
 
@@ -1221,16 +1234,24 @@ class SessionStore(
                 before = (entry.origin, entry.transport_profile)
                 if touch_activity:
                     entry.updated_at = now
+                origin = entry.origin
                 # Creation is the only other writer of origin, so an entry persisted without one
                 # (#146696) stays unroutable for completions, recovery and lane naming until an
                 # inbound turn on this very route fills it.
-                if touch_activity and entry.origin is None:
+                if touch_activity and origin is None:
+                    entry.origin = source
+                elif touch_activity and origin is not None and _replaces_cron_stand_in(origin, source):
+                    # A continuable cron delivery that opens a DM thread seeds the route with the
+                    # stand-in sender "system:cron", which no allowlist admits; the owner's first
+                    # real reply on this same key replaces it (#160241) — the same "an inbound turn
+                    # fills the origin" rule as #146696. A seed nobody answered keeps the stand-in
+                    # and stays refused; the reply source already passed authorization.
                     entry.origin = source
                 # A "dm" key says nothing about how many people share the chat: only the adapter's flag
                 # does, and it can arrive after the route was saved (an adapter that starts to set it,
                 # a direct room that grew). Turns rebuilt from the origin must see it too. A new object,
                 # or the comparison below misses the change and the route is not saved.
-                elif (touch_activity and (origin := entry.origin) is not None and source.chat_type == "dm"
+                elif (touch_activity and origin is not None and source.chat_type == "dm"
                       and source.shared_session and not origin.shared_session):
                     entry.origin = replace_source(origin, shared_session=True)
                 decision.entry = entry

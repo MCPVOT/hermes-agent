@@ -64,6 +64,84 @@ def test_next_inbound_turn_fills_an_origin_nothing_else_can_restore(tmp_path, to
     assert persisted.origin is not None and persisted.origin.to_dict() == source.to_dict()
 
 
+def _cron_thread_sources():
+    """A continuable cron delivery's DM-thread seed source and the owner's in-thread reply source."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    seed = SessionSource(platform=Platform.TELEGRAM, chat_id='555', chat_type='dm', thread_id='777',
+                         user_id='system:cron', user_name='Cron')
+    owner = SessionSource(platform=Platform.TELEGRAM, chat_id='555', chat_type='dm', thread_id='777',
+                          user_id='owner-1', user_name='Owner')
+    return seed, owner
+
+
+def _bare_runner():
+    from gateway.run import GatewayRunner
+    runner = object.__new__(GatewayRunner)
+    runner.pairing_store = None
+    return runner
+
+
+def test_the_owners_reply_replaces_the_cron_stand_in_origin(tmp_path):
+    """#160241: a cron-opened DM thread seeds its route with the stand-in sender ("system:cron");
+    the owner's first real reply on that same DM-thread key becomes the stored origin."""
+    store = _store(tmp_path)
+    seed, owner = _cron_thread_sources()
+    entry = store.get_or_create_session(seed)
+    assert store._generate_session_key(owner) == entry.session_key
+    assert entry.origin.user_id == 'system:cron'
+
+    replied = store.get_or_create_session(owner)
+
+    assert replied.origin is not None and replied.origin.user_id == 'owner-1'
+    persisted = _store(tmp_path).lookup_by_session_key(entry.session_key)
+    assert persisted.origin.user_id == 'owner-1'
+    store.close_all_db_handles()
+
+
+def test_the_replied_cron_thread_authorizes_its_restored_origin(tmp_path, monkeypatch):
+    """After the reply, every revival path that reads entry.origin through _restored_source
+    (plugin injection, auto-resume, heartbeat restore) authorizes the allowlisted owner."""
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'owner-1')
+    store = _store(tmp_path)
+    seed, owner = _cron_thread_sources()
+    entry = store.get_or_create_session(seed)
+    store.get_or_create_session(owner)
+    restored = _store(tmp_path).lookup_by_session_key(entry.session_key)
+
+    runner = _bare_runner()
+    assert runner._is_user_authorized(runner._restored_source(restored)) is True
+    store.close_all_db_handles()
+
+
+def test_a_cron_stand_in_origin_no_human_answered_is_still_refused(tmp_path, monkeypatch):
+    """The fix adopts the reply, it never admits the stand-in: a cron-opened thread nobody has
+    replied on keeps the stand-in origin and stays unauthorized."""
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'owner-1')
+    store = _store(tmp_path)
+    seed, owner = _cron_thread_sources()
+    entry = store.get_or_create_session(seed)
+
+    runner = _bare_runner()
+    assert runner._is_user_authorized(runner._restored_source(entry)) is False
+    assert runner._is_user_authorized(owner) is True
+    store.close_all_db_handles()
+
+
+def test_an_internal_turn_does_not_replace_the_cron_stand_in_origin(tmp_path):
+    """touch_activity=False is an internal/system event, not a human reply: origin unchanged."""
+    from datetime import datetime
+    store = _store(tmp_path)
+    seed, owner = _cron_thread_sources()
+    entry = store.get_or_create_session(seed)
+
+    decision = store._apply_route_checks(entry.session_key, checks=None, force_new=False,
+                                         touch_activity=False, now=datetime.now(), source=owner)
+
+    assert decision.entry.origin.user_id == 'system:cron'
+    store.close_all_db_handles()
+
+
 def test_named_profile_route_heals_from_row_columns_under_multiplex(tmp_path):
     from gateway.config import Platform
     from gateway.session import SessionSource
