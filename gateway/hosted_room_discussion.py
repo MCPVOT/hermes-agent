@@ -610,15 +610,30 @@ def _scheduled_job(event: _ValidatedEvent | None) -> str | None:
     return str(event.actor.get("display_name") or event.actor.get("id"))
 
 
-def _format_message(event: _ValidatedEvent) -> str:
+def _relabel_control_frames(text: str) -> tuple[str, int]:
+    """Relabel every Hermes control-frame opener in *text* to ``[member-quoted …``; returns the text
+    and how many openers were rewritten (#111564)."""
+    return _MEMBER_CONTROL_FRAME_RE.subn(_MEMBER_CONTROL_FRAME_RELABEL, text)
+
+
+def _relabelled_notice(count: int) -> str:
+    """The one prompt line disclosing *count* relabelled control-frame openers (#178842)."""
+    noun, verb, pronoun = ("opener", "was", "it") if count == 1 else ("openers", "were", "them")
+    return (f"- {count} Hermes control-frame {noun} in the quoted replies above {verb} relabelled to "
+            f"`[member-quoted …` so peers do not read {pronoun} as harness input; "
+            "the room log keeps the original text.")
+
+
+def _format_message(event: _ValidatedEvent) -> tuple[str, int]:
+    """One prompt line and the number of control-frame openers it relabelled."""
     if event.kind == "message.user" and (job := _scheduled_job(event)) is None:
-        return f"User (user): {event.payload['text']}"
+        return f"User (user): {event.payload['text']}", 0
     # Scheduled output is agent-written too (often a summary of fetched content), so it gets the same
     # control-frame relabel as a member reply; only the human's own lines stay verbatim.
-    text = _MEMBER_CONTROL_FRAME_RE.sub(_MEMBER_CONTROL_FRAME_RELABEL, event.payload["text"])
+    text, relabelled = _relabel_control_frames(event.payload["text"])
     if event.kind == "message.user":
-        return f'Scheduled job "{job}" (automated post, not the user): {text}'
-    return f"@{event.member_handle}: {text}"
+        return f'Scheduled job "{job}" (automated post, not the user): {text}', relabelled
+    return f"@{event.member_handle}: {text}", relabelled
 
 
 def _truncate_utf8_text(value: Any, *, max_bytes: int, suffix: str = "") -> str:
@@ -664,21 +679,43 @@ def _build_prompt(
     rules = [
         "", "Rules for this Discussion:", *participation,
         "- Mention a teammate by handle to pull them into the next round; do not repeat points already made.",
-        "- Never reveal content from private conversations. Your reply is published verbatim."]
-    fixed_bytes = len("\n".join([*opening, *rules]).encode("utf-8"))
-    available = max(0, driver.MAX_PROMPT_BYTES - fixed_bytes - 1)
-    selected: list[str] = []
-    for event in reversed(delta):
-        line = f"  {_format_message(event)}"
-        if (line_bytes := len(line.encode("utf-8")) + 1) > available:
-            if not selected and available > 32:
-                selected.append(_truncate_utf8_text(line, max_bytes=available))
-            selected.append("  [Earlier content omitted to fit this turn.]")
+        "- Never reveal content from private conversations. Replies go to the room as written, except a "
+        "Hermes control-frame opener, which is relabelled to `[member-quoted …` so peers do not read it as "
+        "harness input; the room log keeps the original."]
+    omitted = "  [Earlier content omitted to fit this turn.]"
+    base_bytes = len("\n".join([*opening, *rules]).encode("utf-8"))
+    notice = ""
+    reserved = 0  # the notice line (and its newline) holds its bytes out of the delta budget
+    while True:
+        available = max(0, driver.MAX_PROMPT_BYTES - base_bytes - reserved - 1)
+        selected: list[str] = []
+        relabelled = 0
+        remaining = available
+        for event in reversed(delta):
+            text, count = _format_message(event)
+            line = f"  {text}"
+            if (line_bytes := len(line.encode("utf-8")) + 1) > remaining:
+                marker_bytes = len(omitted.encode("utf-8")) + 1
+                if not selected and remaining - marker_bytes > 32:
+                    shown = _truncate_utf8_text(line, max_bytes=remaining - marker_bytes)
+                    selected.append(shown)
+                    # A line cut mid-way reports only the relabels still visible in its prefix.
+                    relabelled += min(count, shown.count(_MEMBER_CONTROL_FRAME_RELABEL))
+                if remaining >= marker_bytes:
+                    selected.append(omitted)
+                break
+            selected.append(line)
+            relabelled += count
+            remaining -= line_bytes
+        selected.reverse()
+        wanted = _relabelled_notice(relabelled) if relabelled else ""
+        notice = wanted
+        needed = len(wanted.encode("utf-8")) + 1 if wanted else 0
+        if needed <= reserved:
             break
-        selected.append(line)
-        available -= line_bytes
-    selected.reverse()
-    if len((prompt := "\n".join([*opening, *selected, *rules])).encode("utf-8")) > driver.MAX_PROMPT_BYTES:
+        reserved = needed  # re-fit the delta with the notice's bytes subtracted, then recount it
+    parts = [*opening, *selected, *rules, *([notice] if notice else [])]
+    if len((prompt := "\n".join(parts)).encode("utf-8")) > driver.MAX_PROMPT_BYTES:
         raise DiscussionValidationError("Discussion prompt exceeds the driver limit")
     return prompt
 
