@@ -96,3 +96,31 @@ def test_stdout_eof_fails_in_flight_request_promptly():
     assert client._pending == {}
     client._fail_pending_requests("codex app-server client is closing")  # idempotent
     client._proc.stdout.close()
+
+
+def test_the_spawned_stdio_pipes_are_buffered(tmp_path):
+    """#178355: a long thread's thread/resume reply is one large JSON line; readline() on a raw
+    (bufsize=0) pipe reads it a byte per syscall (a 42 MB reply took ~30 s). The spawn must hand
+    the client buffered pipes, and a reply must still arrive intact."""
+    import sys
+    import textwrap
+
+    fake = tmp_path / "fake-codex"
+    fake.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, sys
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if "id" in msg:
+                sys.stdout.write(json.dumps({{"id": msg["id"], "result": {{"thread": {{"id": "t-1"}}}}}}) + "\\n")
+                sys.stdout.flush()
+                break
+        """))
+    fake.chmod(0o755)
+    client = CodexAppServerClient(codex_bin=str(fake))
+    try:
+        assert hasattr(client._proc.stdout, "peek"), "stdout pipe is unbuffered (readline reads a byte per syscall)"
+        assert client.request("thread/resume", {"threadId": "t-1", "excludeTurns": True}, timeout=10) == {
+            "thread": {"id": "t-1"}}
+    finally:
+        client.close()

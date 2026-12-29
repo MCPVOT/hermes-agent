@@ -314,10 +314,15 @@ class CodexAppServerSession:
 
     def _resume_thread(self, wanted: str, params: dict[str, Any]) -> str:
         """``thread/resume`` for the stored id; the same thread/start params ride along so the resumed thread
-        carries the CURRENT prompt composition and provider (accepted by the resume schema, codex 0.147)."""
+        carries the CURRENT prompt composition and provider (accepted by the resume schema, codex 0.147).
+        ``excludeTurns`` keeps codex from serializing the thread's whole turn history into the reply:
+        a long thread answers with a single tens-of-MB JSON line that took longer to read than the 15 s
+        timeout, so every resume of that session failed (#178355). Only the thread id is read back."""
         assert self._client is not None
         try:
-            result = self._client.request("thread/resume", {"threadId": wanted, **params}, timeout=15)
+            result = self._client.request(
+                "thread/resume", {"threadId": wanted, "excludeTurns": True, **params}, timeout=15,
+            )
         except CodexAppServerError as exc:
             raise CodexThreadResumeError(wanted, exc.message) from exc
         thread_id = _extract_thread_id(result)

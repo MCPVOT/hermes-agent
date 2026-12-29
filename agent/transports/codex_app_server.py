@@ -141,9 +141,12 @@ class CodexAppServerClient:
         # See #56747.
         from hermes_cli._subprocess_compat import windows_hide_flags
 
+        # Buffered pipes (the default), never raw: readline() on an unbuffered pipe reads one byte
+        # per syscall, so a single large JSON line (a long thread's history) took tens of seconds
+        # to read (#178355). Every write is flushed right after it is encoded.
         self._proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=0, env=spawn_env, creationflags=windows_hide_flags(),
+            bufsize=-1, env=spawn_env, creationflags=windows_hide_flags(),
         )
         self._next_id = 1
         self._pending: dict[int, queue.Queue] = {}  # request id -> single-slot reply queue
