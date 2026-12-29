@@ -155,3 +155,82 @@ def test_bare_string_into_list_slot_absent_from_defaults_is_refused(user_home, c
             set_config_value(key, "a,b")
         assert "must be a list" in capsys.readouterr().err
     assert read_raw_config() in (None, {})
+
+
+# ---------------------------------------------------------------------------
+# Model-gate keys: the docs offer "auto" OR a list of model-name substrings (#179374)
+# ---------------------------------------------------------------------------
+
+GATE_KEYS = ("agent.tool_use_enforcement", "agent.execution_guidance", "agent.intent_ack_continuation")
+
+
+@pytest.mark.parametrize("key", GATE_KEYS)
+def test_model_gate_list_literal_is_parsed_to_list(user_home, key):
+    from hermes_cli.config import read_raw_config, set_config_value
+
+    set_config_value(key, '["gpt", "codex"]')
+    raw = read_raw_config()
+    assert raw["agent"][key.split(".", 1)[1]] == ["gpt", "codex"]
+
+
+def test_tool_use_enforcement_list_gates_the_follow_through_block(user_home):
+    from agent.model_guidance.follow_through import FOLLOW_THROUGH_MODELS
+    from agent.system_prompt import _model_gate
+    from hermes_cli.config import read_raw_config, set_config_value
+
+    set_config_value("agent.tool_use_enforcement", '["acme"]')
+    stored = read_raw_config()["agent"]["tool_use_enforcement"]
+
+    assert _model_gate(stored, "acme-large-1", FOLLOW_THROUGH_MODELS) is True
+    assert _model_gate(stored, "claude-opus-5.6", FOLLOW_THROUGH_MODELS) is False  # "auto" would match claude
+    assert _model_gate("auto", "claude-opus-5.6", FOLLOW_THROUGH_MODELS) is True
+
+
+def test_intent_ack_continuation_list_is_the_mode_that_gates(user_home):
+    from types import SimpleNamespace
+
+    from agent.agent_runtime_helpers import intent_ack_continuation_mode
+    from hermes_cli.config import read_raw_config, set_config_value
+
+    set_config_value("agent.intent_ack_continuation", '["acme"]')
+    stored = read_raw_config()["agent"]["intent_ack_continuation"]
+
+    def mode(model):
+        return intent_ack_continuation_mode(SimpleNamespace(_intent_ack_continuation=stored, model=model,
+                                                           api_mode="codex_responses"))
+
+    assert mode("acme-large-1") == "all"
+    assert mode("claude-opus-5.6") == "off"  # "auto" is codex_only for a codex model
+
+
+def test_a_model_gate_string_form_still_stores_the_string(user_home):
+    from hermes_cli.config import read_raw_config, set_config_value
+
+    set_config_value("agent.tool_use_enforcement", '["acme"]')
+    set_config_value("agent.tool_use_enforcement", "auto")
+    assert read_raw_config()["agent"]["tool_use_enforcement"] == "auto"
+    set_config_value("agent.tool_use_enforcement", "true")
+    assert read_raw_config()["agent"]["tool_use_enforcement"] == "true"
+
+
+def test_quoted_list_literal_on_a_gate_key_stays_a_string(user_home):
+    from hermes_cli.config import read_raw_config, set_config_value
+
+    set_config_value("agent.tool_use_enforcement", "'[text'")
+    assert read_raw_config()["agent"]["tool_use_enforcement"] == "'[text'"
+
+
+def test_invalid_list_literal_on_a_gate_key_is_refused_and_nothing_written(user_home, capsys):
+    from hermes_cli.config import read_raw_config, set_config_value
+
+    with pytest.raises(SystemExit):
+        set_config_value("agent.tool_use_enforcement", '["unclosed')
+    assert "not valid yaml/json" in capsys.readouterr().err.lower()
+    assert "tool_use_enforcement" not in (read_raw_config() or {}).get("agent", {})
+
+
+def test_plain_string_enum_keys_keep_their_string_form(user_home):
+    from hermes_cli.config import read_raw_config, set_config_value
+
+    set_config_value("approvals.mode", "off")
+    assert read_raw_config()["approvals"]["mode"] == "off"

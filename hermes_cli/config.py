@@ -2657,6 +2657,19 @@ def _is_wrong_prefix_suggestion(key: str, suggestion: Optional[str]) -> bool:
     )
 
 
+# String-typed settings whose readers also accept a LIST of model-name substrings, where the string
+# default is only the "auto" shorthand: ``agent/system_prompt.py::_model_gate`` and
+# ``intent_ack_continuation_mode`` gate on ``isinstance(setting, list)`` / a substring match, so a
+# list literal must be parsed for these keys instead of being stored as text every reader ignores
+# (#179374). Their value is legal as either shape, so an on-disk list does not fix the container
+# type (a model-gate key can be switched back to ``auto``/``true``/``false``).
+_STR_OR_LIST_CONFIG_KEYS = frozenset({
+    "agent.tool_use_enforcement",
+    "agent.execution_guidance",
+    "agent.intent_ack_continuation",
+})
+
+
 def _coerce_config_set_value(key: str, value: str) -> Any:
     """Auto-coerce a ``hermes config set`` string to bool/None/int/float/list/dict.
     String-typed settings (per ``DEFAULT_CONFIG``) are preserved verbatim so enum members such as
@@ -2664,10 +2677,12 @@ def _coerce_config_set_value(key: str, value: str) -> Any:
     isinstance-gated readers see real structures; the trigger is conservative.
     Bare ``model`` is the exception: its string default is the model-id shorthand, so a structured
     literal there is parsed for the section guard to gate instead of riding into model.default
-    as a bogus id (#131435). ``${VAR}`` references share the parsing (:func:`parse_setting_text`)."""
+    as a bogus id (#131435). ``${VAR}`` references share the parsing (:func:`parse_setting_text`).
+    The keys in :data:`_STR_OR_LIST_CONFIG_KEYS` are the other exception: their readers take either
+    the string shorthand or a list, so a list literal is parsed for them too (#179374)."""
     default = _default_value_for_key(key)
     if isinstance(default, str) and _legacy_boolean_word(key, value) is None and not (
-            key == "model" and _looks_structured_value(value)):
+            (key == "model" or key in _STR_OR_LIST_CONFIG_KEYS) and _looks_structured_value(value)):
         return value
     try:
         return parse_setting_text(value, default)
@@ -2707,7 +2722,9 @@ def _expected_container_type(key: str, user_config: dict[str, Any]) -> Optional[
     schema_node = cfg_get(DEFAULT_CONFIG, *parts)
     if len(parts) == 1 and isinstance(schema_node, dict):
         schema_node = None
-    existing = _get_nested(user_config, key)
+    # A model-gate key takes the string shorthand or a list; a list stored earlier is not a schema
+    # fix that would forbid storing ``auto``/``true``/``false`` again (see _STR_OR_LIST_CONFIG_KEYS).
+    existing = None if key in _STR_OR_LIST_CONFIG_KEYS else _get_nested(user_config, key)
     for node in (schema_node, _KNOWN_CONTAINER_TYPES.get(key), existing):
         if isinstance(node, dict) or node == "mapping":
             return "mapping"
