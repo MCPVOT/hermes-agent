@@ -92,16 +92,21 @@ def _redact_unsigned_detail(detail: Any) -> Any:
     return detail if redacted == text else {**detail, key: redacted}
 
 
-# Chat-completions relays of Responses models (Venice, #157091) inline the signed reasoning item in
-# plain ``reasoning_content`` as ``__ENCRYPTED_REASONING__id=rs_…`` + ciphertext; the provider
-# verifies it on replay, and its ``gAAAA…`` body matches the Fernet token pattern. Only a whole
-# recognized block is exempt: a bare marker mentioned in readable text is ordinary text.
+# Chat-completions relays of Responses models inline the signed reasoning item in plain
+# ``reasoning_content``: Venice (#157091) as ``__ENCRYPTED_REASONING__id=rs_…`` + ciphertext, and
+# others as a JSON item — Sakana Fugu's ``[{"type":"reasoning","id":"rs_…","summary":[],
+# "encrypted_content":"i6n9c:gAAAA…"}]`` (#179310). The provider verifies the sealed body on replay
+# and its ``gAAAA…`` body matches the Fernet token pattern, so masking it 400s the next turn. Only a
+# whole recognized sealed span is exempt: a bare marker mentioned in readable text, or a JSON object
+# without a sealed field, stays ordinary readable text and is redacted as before.
+_SEALED_REASONING_JSON = (
+    r'\{[^{}]*"(?:encrypted_content|signature|thought_signature)"\s*:\s*"[^"]+"[^{}]*\}')
 _ENCRYPTED_REASONING_BLOCK = re.compile(
-    r"(__ENCRYPTED_REASONING__id=rs_[A-Za-z0-9_-]+\s*gAAAA[A-Za-z0-9_=-]+)")
+    r"(__ENCRYPTED_REASONING__id=rs_[A-Za-z0-9_-]+\s*gAAAA[A-Za-z0-9_=-]+|" + _SEALED_REASONING_JSON + r")")
 
 
 def _redact_reasoning_text(text: str) -> str:
-    """Redact readable reasoning; inline encrypted-reasoning blocks are replay material, kept byte-exact."""
+    """Redact readable reasoning; inline sealed reasoning blocks are replay material, kept byte-exact."""
     from agent.redact import redact_sensitive_text
     parts = _ENCRYPTED_REASONING_BLOCK.split(text)
     # split() with one capture group alternates readable text (even) and sealed blocks (odd).

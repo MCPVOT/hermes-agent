@@ -121,6 +121,56 @@ def test_bare_encrypted_marker_does_not_exempt_readable_text(tmp_path, monkeypat
     assert _SECRET not in stored["reasoning_content"]
 
 
+def _fugu_sealed() -> str:
+    """A signed reasoning item inlined as JSON in ``reasoning_content`` (Sakana Fugu relay)."""
+    return ('fugu-r1:[{"type":"reasoning","id":"rs_0abc","summary":[],'
+            f'"encrypted_content":"i6n9c:gAAAAAB{"Z" * 300}"}}]')
+
+
+def test_inline_fugu_signed_reasoning_replays_byte_exact(tmp_path, monkeypatch):
+    """#179310: a relay that inlines a provider-signed reasoning item as JSON inside
+    ``reasoning_content`` verifies it on replay; its ``gAAAA…`` body must not be masked at storage
+    time (the Fernet token pattern used to shorten it to a stub and the next turn 400'd)."""
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True, raising=False)
+    sealed = _fugu_sealed()
+    source = _Msg(reasoning_content=sealed,
+                  reasoning_details=[{"type": "reasoning.text", "text": sealed}])
+    stored, rows = _persist(tmp_path, build_assistant_message(_Agent(), source, "stop"))
+
+    assert stored["reasoning_content"] == sealed
+    assert stored["reasoning_details"][0]["text"] == sealed
+    assert rows[0][1] == sealed  # the state.db row itself
+
+
+def test_readable_reasoning_beside_a_sealed_item_is_still_redacted(tmp_path, monkeypatch):
+    """Only the sealed JSON object is exempt: readable reasoning before/after it is still masked."""
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True, raising=False)
+    sealed = _fugu_sealed()
+    source = _Msg(reasoning_content=f"{_THOUGHT} {sealed} then {_THOUGHT}")
+    stored, _rows = _persist(tmp_path, build_assistant_message(_Agent(), source, "stop"))
+
+    out = stored["reasoning_content"]
+    assert out.count(sealed) == 1
+    assert _SECRET not in out
+    assert out.startswith("I will use the token ")
+
+
+@pytest.mark.parametrize("reasoning", [
+    '{"type":"reasoning","summary":"use ' + _SECRET + '"}',
+    '{"type":"reasoning","id":"rs_0abc","summary":["' + _SECRET + '"]}',
+    'The field "encrypted_content" holds the blob; ' + _THOUGHT,
+    'fugu-r1: the relay sends "encrypted_content" JSON items. ' + _THOUGHT,
+], ids=["json-no-sealed-field", "json-other-fields", "prose-mentions-field", "prose-with-prefix"])
+def test_a_json_object_or_prose_without_a_sealed_item_still_masks_tokens(tmp_path, monkeypatch, reasoning):
+    """The exemption is one sealed JSON object span, never a whole-string 'starts with [` / `{`
+    and mentions signature' pass — a credential in readable reasoning beside it stays masked."""
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True, raising=False)
+    source = _Msg(reasoning_content=reasoning)
+    stored, _rows = _persist(tmp_path, build_assistant_message(_Agent(), source, "stop"))
+
+    assert _SECRET not in stored["reasoning_content"]
+
+
 def test_redaction_off_keeps_reasoning_verbatim(tmp_path, monkeypatch):
     monkeypatch.setattr("agent.redact._REDACT_ENABLED", False, raising=False)
     msg = build_assistant_message(_Agent(), _assistant_message(), "stop")
