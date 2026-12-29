@@ -39,6 +39,84 @@ def observed_media_text(content: str, metadata: dict | None) -> str:
     return content if to_agent_visible_cache_path(str(root)) else f"{prefix} unavailable in this sandbox]"
 
 
+# The generated notes a gateway turn prepends before the person's own words, by the fixed prefix each
+# generator writes and the media kind it names (the label an empty preview falls back to).
+_LEADING_NOTE_KINDS = (
+    ("[The user sent an audio file attachment: ", "audio"),
+    ("[The user sent a video attachment: ", "video"),
+    ("[The user sent a document: ", "attachment"),
+    ("[The user sent a text document: ", "attachment"),
+    ("[The user sent a voice message: ", "voice"),
+    ("[The user sent a voice message but it came through empty or inaudible", "voice"),
+    ("[voice message could not be transcribed", "voice"),
+    ("[The user sent an image. File unavailable", "photo"),
+    ("[The user sent an image~ ", "photo"),
+    ("[The user sent an image but ", "photo"),
+    ("[The user attached an image with this message. ", "photo"),
+    ("[User sent an image: ", "photo"),
+    ("[User sent audio: ", "audio"),
+    ("[User sent a video: ", "video"),
+    ("[User sent a file: ", "attachment"),
+)
+# A line that is nothing but the machine refs ``durable_user_text`` writes for a media turn.
+_REF_LINE = re.compile(r"^(?:@(?:image|file):\S+\s*)+$")
+
+# The catalog's media-kind labels (all catalogs carry them), for a row with no authored words left
+# after the peel: the reply says what the message was instead of echoing the gateway's note.
+PREVIEW_KIND_LABELS = {
+    "audio": "platform.telegram.media.kind_audio", "video": "platform.telegram.media.kind_video",
+    "photo": "platform.telegram.media.kind_photo", "voice": "platform.telegram.media.kind_voice",
+    "attachment": "platform.telegram.media.kind_attachment",
+}
+
+
+def _leading_note_kind(block: str) -> str | None:
+    """The media kind of a generated leading note block, or None when the block is not one."""
+    for prefix, kind in _LEADING_NOTE_KINDS:
+        if block.startswith(prefix):
+            return kind
+    # The STT note (``audio_marker``): a quoted transcript line, then the ``[User sent audio: …]``
+    # marker on its own line.
+    quoted, sep, marker = block.rpartition("\n")
+    if sep and quoted.startswith('"') and quoted.endswith('"') and marker.startswith("[User sent audio:"):
+        return "voice"
+    return None
+
+
+def authored_preview_text(text: str) -> tuple[str, str | None]:
+    """``(text, kind)``: the person's own words in a durable user row, for a reply shown in the chat.
+
+    A gateway turn's row opens with the generated notes written for the agent (attachment, document,
+    voice and image notes carrying the file's host path, the STT transcript marker, media
+    placeholders) and may end with the ``@image:``/``@file:`` refs a media turn persists. A reply
+    that echoes the row can post a host path — often the account name — into the chat. Only leading
+    note blocks and ref-only lines are peeled, and *kind* names the media kind peeled (None when
+    nothing was) so an empty remainder can be labelled instead. Nothing here writes: the stored row,
+    the replay and ``/retry`` keep every note.
+    """
+    blocks = text.split("\n\n")
+    index, kind = 0, None
+    while index < len(blocks):
+        block = blocks[index].strip()
+        if not block:
+            index += 1
+            continue
+        found = _leading_note_kind(block)
+        if found is None:
+            break
+        kind, index = found, index + 1
+    rest = "\n\n".join(blocks[index:])
+    lines = rest.split("\n")
+    kept = [line for line in lines if not _REF_LINE.match(line.strip())]
+    if len(kept) != len(lines):
+        if kind is None:
+            kind = "photo" if "@image:" in rest else "attachment"
+        rest = "\n".join(kept)
+    if kind is None:
+        return text, None
+    return rest.strip(), kind
+
+
 def audio_marker(transcript: str | None, visible: str | None) -> str:
     if transcript is not None:
         return f'"{transcript}"\n[User sent audio: {visible or "unavailable in this sandbox"}]'

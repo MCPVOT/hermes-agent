@@ -916,7 +916,13 @@ class GatewaySessionCommandsMixin:
         except Exception as e:
             logger.debug("undo: cached-agent eviction skipped: %s", e)
         target_text = result["target_text"]
-        preview = target_text[:200] + "..." if len(target_text) > 200 else target_text
+        # The row opens with the gateway's own notes for the agent (a host path in an attachment
+        # note) — the chat reply shows the person's words only; /retry re-sends target_text whole.
+        from gateway.run_inbound_media import PREVIEW_KIND_LABELS, authored_preview_text
+        preview_text, media_kind = authored_preview_text(target_text)
+        if media_kind and not preview_text:
+            preview_text = t(PREVIEW_KIND_LABELS[media_kind])
+        preview = preview_text[:200] + "..." if len(preview_text) > 200 else preview_text
         reply = t("gateway.undo.removed", turns=result["turns_undone"],
                   count=result["rewound_count"], preview=preview)
         if (mgr := self._checkpoint_manager(source)) is not None:
