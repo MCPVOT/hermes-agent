@@ -219,7 +219,9 @@ def _discussion_events(
     for receipts, bound in ((0, max_active_events), (1, MAX_ACTIVE_RETRY_RECEIPTS)):
         rows = conn.execute("""SELECT event_json FROM hosted_room_policy_events
                WHERE room_id=? AND discussion_event_id=?
-                 AND (json_extract(event_json, '$.kind') = 'turn.deferred') = ?
+                 AND CASE WHEN json_valid(event_json)
+                          THEN (json_extract(event_json, '$.kind') = 'turn.deferred') = ?
+                          ELSE 0 END
                ORDER BY seq LIMIT ?""",
             (room_id, discussion_event_id, receipts, bound + 1)).fetchall()
         if len(rows) > bound:
