@@ -15,9 +15,18 @@ _MAX_NAMES = 256
 _MAX_BYTES = 256 * 1024
 
 
-def _client_request(request_json: str, derived: Optional[list[str]] = None) -> Any:
-    """The frozen create request as the client sent it."""
-    request = json.loads(request_json)
+def _request_object(request_json: str) -> Any:
+    """The frozen create request as a dict, or None when the text is not a JSON object."""
+    try:
+        request = json.loads(request_json)
+    except (TypeError, ValueError):
+        return None
+    return request if isinstance(request, dict) else None
+
+
+def _client_request_of(request: Mapping[str, Any], derived: Optional[list[str]] = None) -> Any:
+    """The frozen create request as the client sent it (a copy; the caller's dict is not mutated)."""
+    request = dict(request)
     request.pop("desktop_local", None)
     if derived is None:
         request.pop("route_derived", None)
@@ -28,16 +37,29 @@ def _client_request(request_json: str, derived: Optional[list[str]] = None) -> A
     return request
 
 
+def _client_request(request_json: str, derived: Optional[list[str]] = None) -> Any:
+    """The frozen create request as the client sent it."""
+    request = _request_object(request_json)
+    if request is None:
+        raise ValueError("the frozen create request is not a JSON object")
+    return _client_request_of(request, derived)
+
+
 def _same_create_request(saved_json: str, retry_json: str) -> bool:
-    """Whether the retried create request is the stored one as the client sent it."""
-    derived = json.loads(saved_json).get("route_derived")
-    if _client_request(saved_json, derived) == _client_request(retry_json, derived):
+    """Whether the retried create request is the stored one as the client sent it. A stored or
+    retried text that is not a JSON object is not the same request (a truncated receipt column is a
+    refusal, never a decoder error)."""
+    saved, retry_raw = _request_object(saved_json), _request_object(retry_json)
+    if saved is None or retry_raw is None:
+        return False
+    derived = saved.get("route_derived")
+    if _client_request_of(saved, derived) == _client_request_of(retry_raw, derived):
         return True
-    retry = json.loads(retry_json)
+    retry = dict(retry_raw)
     if retry.get("model_requested") == retry.get("model"):
         retry.pop("model_requested", None)
         retry.pop("route_derived", None)
-    return bool(json.loads(saved_json) == retry)
+    return bool(saved == retry)
 
 
 def _kept(name: str, rules: Mapping[str, Any]) -> bool:
@@ -61,9 +83,10 @@ def _retry_matches(committed: Mapping[str, Any], request: Mapping[str, Any]) -> 
     rules = committed.get("client_env_rules_json")
     try:
         sent = _normalise_client_env(request["client_env"], None if rules is None else json.loads(rules))
-    except ValueError:
+        frozen = json.loads(stored)
+    except (TypeError, ValueError):
         return False
-    return bool(sent == json.loads(stored))
+    return bool(sent == frozen)
 
 
 def same_create_retry(saved_policy: Mapping[str, Any], retry_json: str, client_request: Mapping[str, Any]) -> bool:

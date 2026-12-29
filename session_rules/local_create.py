@@ -57,21 +57,28 @@ def retry_matches(committed: dict, request: dict) -> bool:
     stored = committed.get('client_env_json')
     if stored is None or 'client_env' not in request:
         return stored is None and 'client_env' not in request
+    # A stored map or its frozen rules that cannot be decoded is not a match (never a decoder error).
     rules = committed.get('client_env_rules_json')
     try:
         sent = normalise_client_env(request['client_env'], None if rules is None else json.loads(rules))
-    except ValueError:
+        frozen = json.loads(stored)
+    except (TypeError, ValueError):
         return False
-    return sent == json.loads(stored)
+    return sent == frozen
 
 
-def client_request(request_json, derived=None):
-    """A frozen create request as the client sent it: an owner-resolved ``-m`` route (``model_requested``)
-    compares by the name the client typed, not by the model and the *derived* fields (a receipt from
-    before ``route_derived``: the endpoint) its ``${VAR}`` refs expanded to at the time. ``desktop_local``
-    (``gateway.session_policy.LOCAL_DESKTOP_CHAT``), which an earlier owner stamped into the request, was
-    never sent."""
-    request = json.loads(request_json)
+def _request_object(request_json) -> dict | None:
+    """The frozen create request as a dict, or None when the stored text is not a JSON object (a
+    truncated or foreign-typed receipt column is "not the same request", never a decoder error)."""
+    try:
+        request = json.loads(request_json)
+    except (TypeError, ValueError):
+        return None
+    return request if isinstance(request, dict) else None
+
+
+def _client_request_of(request: dict, derived=None) -> dict:
+    request = dict(request)
     request.pop('desktop_local', None)
     if derived is None:
         request.pop('route_derived', None)
@@ -82,14 +89,30 @@ def client_request(request_json, derived=None):
     return request
 
 
+def client_request(request_json, derived=None):
+    """A frozen create request as the client sent it: an owner-resolved ``-m`` route (``model_requested``)
+    compares by the name the client typed, not by the model and the *derived* fields (a receipt from
+    before ``route_derived``: the endpoint) its ``${VAR}`` refs expanded to at the time. ``desktop_local``
+    (``gateway.session_policy.LOCAL_DESKTOP_CHAT``), which an earlier owner stamped into the request, was
+    never sent. A text that is not a JSON object is refused as a ``ValueError``."""
+    request = _request_object(request_json)
+    if request is None:
+        raise ValueError('the frozen create request is not a JSON object')
+    return _client_request_of(request, derived)
+
+
 def _changed_request_fields(saved_json: str, retry_json: str) -> list[str]:
     """The keys whose values differ between the frozen request and the retry, as
     ``same_create_request`` compares them; empty when it matches. Names only: a value may be
-    a credential, and the refusal that carries them is logged and framed to the client."""
-    saved_raw, retry_raw = json.loads(saved_json), json.loads(retry_json)
+    a credential, and the refusal that carries them is logged and framed to the client. A stored or
+    retried text that is not a JSON object (a truncated receipt column) names no field the client
+    changed: it is the existing ``request`` fallback, so the retry is not the frozen request (#179360)."""
+    saved_raw, retry_raw = _request_object(saved_json), _request_object(retry_json)
+    if saved_raw is None or retry_raw is None:
+        return ['request']
     derived = saved_raw.get('route_derived')
-    saved = client_request(saved_json, derived)
-    retry = client_request(retry_json, derived)
+    saved = _client_request_of(saved_raw, derived)
+    retry = _client_request_of(retry_raw, derived)
     if saved == retry:
         return []
     fallback = dict(retry_raw)
@@ -106,7 +129,7 @@ def _changed_request_fields(saved_json: str, retry_json: str) -> list[str]:
             if key != 'route_derived' and saved.get(key, missing) != retry.get(key, missing)}
     # A route field the owner derived on one side and the client sent on the other (an alias's
     # ``provider`` sent explicitly) differs only in that provenance: name the field itself.
-    sent_derived = _sent_vs_derived(saved_json, retry_json) | _sent_vs_derived(retry_json, saved_json)
+    sent_derived = _sent_vs_derived(saved_raw, retry_raw) | _sent_vs_derived(retry_raw, saved_raw)
     if 'base_url' in sent_derived and _same_typed_model(saved_raw, retry_raw):
         # An explicit base_url skips alias resolution and its model_requested stamp: the model
         # name the client typed is unchanged, only the endpoint's provenance moved.
@@ -129,16 +152,16 @@ def _derived_names(request: dict) -> set[str]:
     return {name for name in derived if name in ('provider', 'base_url')} if isinstance(derived, list) else set()
 
 
-def _sent_vs_derived(derived_json: str, sent_json: str) -> set[str]:
+def _sent_vs_derived(derived_request: dict, sent_request: dict) -> set[str]:
     """Route fields the owner derived in one request that the client sent itself in the other."""
-    derived, sent = json.loads(derived_json), json.loads(sent_json)
-    return {name for name in _derived_names(derived) - _derived_names(sent) if name in sent}
+    return {name for name in _derived_names(derived_request) - _derived_names(sent_request) if name in sent_request}
 
 
 def same_create_request(saved_json, retry_json):
     """Whether a create retry carries the frozen request it resumes: one check for a retry that finds the
     session committed and one staged before it was. The saved receipt's provenance names the owner's
-    fields; one from before a same-name alias got ``model_requested`` compares exactly, as it did."""
+    fields; one from before a same-name alias got ``model_requested`` compares exactly, as it did. A
+    saved or retried text that is not a JSON object is not the same request (#179360)."""
     return not _changed_request_fields(saved_json, retry_json)
 
 
