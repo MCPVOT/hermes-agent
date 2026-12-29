@@ -848,6 +848,17 @@ _PROVIDER_CODE_VERDICTS: dict[str, dict[str, Verdict]] = {
 # signal — OpenAI stamps it on genuine overflow 400s too.
 _400_VALIDATION_CODES = {"unknown_parameter", "unsupported_parameter"}
 _5XX_VALIDATION_CODES = _400_VALIDATION_CODES | {"invalid_request_error"}
+
+# A 5xx whose body says the model finished without writing an answer (or calling a tool) and that
+# the same request to the same model will likely end the same way is a deterministic verdict on
+# THIS request, not an outage (#179054): every resend bills again and ends identically. Abort and
+# fall back like the other format errors instead of retry-flooding behind "Provider temporarily
+# unavailable". Some gateways send the code only, or the wording only.
+_5XX_DETERMINISTIC_CODES = frozenset({"empty_answer", "answer_cut_short"})
+_5XX_DETERMINISTIC_PATTERNS = (
+    "will likely end the same way", "finished without writing an answer",
+    "without writing an answer or calling a tool", "answer_cut_short", "empty_answer",
+)
 _400_VALIDATION_PATTERNS = tuple(p for p in _REQUEST_VALIDATION_PATTERNS if p != "invalid_request_error")
 
 
@@ -1461,13 +1472,31 @@ def _status_429(c: _Ctx) -> Verdict:
     return _V_RATE_LIMIT
 
 
+def _deterministic_5xx(c: _Ctx) -> Optional[Verdict]:
+    """A 5xx that itself says a resend will fail the same way (#179054)."""
+    if c.code in _5XX_DETERMINISTIC_CODES or any(p in c.msg for p in _5XX_DETERMINISTIC_PATTERNS):
+        return _V_FORMAT_ERROR
+    return None
+
+
 def _status_5xx(c: _Ctx) -> Verdict:
+    deterministic = _deterministic_5xx(c)
+    if deterministic is not None:
+        return deterministic
     # Request-validation errors as 5xx (codex.nekos.me) fail fast instead of
     # retry-flooding — unless the parameter was injected server-side.
     validation = any(p in c.msg for p in _REQUEST_VALIDATION_PATTERNS) or c.code in _5XX_VALIDATION_CODES
     if validation and not _is_server_injected_param_rejection(c.msg, c.provider_slug):
         return _V_FORMAT_ERROR
     return _first_match(_RESPONSE_SIZE.sub(" ", c.msg), _OVERFLOW_AS_5XX_RULES) or _V_SERVER_ERROR
+
+
+def _status_5xx_overloaded(c: _Ctx) -> Verdict:
+    """503/529: overloaded backoff, unless the body says the failure is deterministic."""
+    deterministic = _deterministic_5xx(c)
+    if deterministic is not None:
+        return deterministic
+    return _first_match(_RESPONSE_SIZE.sub(" ", c.msg), _OVERFLOW_AS_5XX_RULES) or _V_OVERLOADED
 
 
 def _is_nous_route(c: _Ctx) -> bool:
@@ -1710,8 +1739,7 @@ _STATUS_HANDLERS: dict[int, Callable[[_Ctx], Verdict]] = {
                     else _V_RATE_LIMIT if any(p in c.msg for p in _RATE_LIMIT_PATTERNS) else _V_PAYLOAD_TOO_LARGE),
     422: lambda c: _classify_image_tool_422(c),
     429: _status_429, 500: _status_5xx, 502: _status_5xx,
-    503: lambda c: _first_match(_RESPONSE_SIZE.sub(" ", c.msg), _OVERFLOW_AS_5XX_RULES) or _V_OVERLOADED,
-    529: lambda c: _first_match(_RESPONSE_SIZE.sub(" ", c.msg), _OVERFLOW_AS_5XX_RULES) or _V_OVERLOADED,
+    503: _status_5xx_overloaded, 529: _status_5xx_overloaded,
 }
 
 
