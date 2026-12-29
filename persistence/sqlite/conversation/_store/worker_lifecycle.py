@@ -4,8 +4,17 @@
 import json
 import time
 from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite._schema_ddl import _sql_json_extract
 from persistence.sqlite.conversation._store.prompt_refs import drop_prompts_if_unreferenced
 from persistence.sqlite.conversation._store.sessions import _inherit_parent_session_metadata, _own_profile_name
+
+# The keep-existing upsert reads the STORED model_config with json_type/json_remove/json_extract; one
+# corrupt value ('{bad') made every create_session for that id raise `malformed JSON` (#178947). The old
+# value goes through json_valid: a non-JSON value carries no `_reset_from` marker (it is not a reset row),
+# and the guarded COALESCE below lets an incoming valid config replace it, so the normal entry repairs the
+# row. Valid old values are read exactly as before.
+_OLD_CONFIG_SQL = "CASE WHEN json_valid(sessions.model_config) THEN sessions.model_config ELSE json_object() END"
+_OLD_RESET_FROM_SQL = _sql_json_extract("sessions.model_config", "$._reset_from")
 
 
 def insert_session_row_in_transaction(
@@ -37,7 +46,7 @@ def insert_session_row_in_transaction(
         model_config = {key: value for key, value in model_config.items() if key != "_delegate_from"}
     system_prompt_hash = holder._store_system_prompt(conn, system_prompt)
     conn.execute(
-        """INSERT INTO sessions (
+        f"""INSERT INTO sessions (
            id, source, created_source, user_id, session_key, chat_id, chat_type, thread_id,
            model, model_config, system_prompt, system_prompt_hash,
            parent_session_id, cwd, profile_name, transport_profile, git_repo_root,
@@ -54,22 +63,21 @@ def insert_session_row_in_transaction(
                model_config = CASE
                    WHEN excluded.model_config IS NOT NULL
                         AND json_type(
-                            sessions.model_config, '$._reset_from'
+                            {_OLD_CONFIG_SQL}, '$._reset_from'
                         ) IS NOT NULL
                         AND json_remove(
-                            sessions.model_config, '$._reset_from'
-                        ) = '{}'
+                            {_OLD_CONFIG_SQL}, '$._reset_from'
+                        ) = '{{}}'
                    THEN json_set(
                        -- a reset row is the chat itself: a delegate marker riding the incoming
                        -- config would hide it from every list while it keeps the route (#109073)
                        json_remove(excluded.model_config, '$._delegate_from'),
                        '$._reset_from',
-                       json_extract(
-                           sessions.model_config, '$._reset_from'
-                       )
+                       {_OLD_RESET_FROM_SQL}
                    )
                    ELSE COALESCE(
-                       sessions.model_config, excluded.model_config
+                       CASE WHEN json_valid(sessions.model_config) THEN sessions.model_config END,
+                       excluded.model_config
                    )
                END,
                system_prompt_hash = COALESCE(
