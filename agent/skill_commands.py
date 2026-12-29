@@ -882,6 +882,43 @@ def get_interactive_skill_commands() -> dict[str, dict[str, Any]]:
     return commands
 
 
+def _omitted_collision_commands() -> dict[str, dict[str, Any]]:
+    """Installed skills the slash menus leave out because their slug is a core command
+    (``skill_command_collision_note``): the scan skips their auto-registration so the built-in
+    keeps ``/<slug>``, and the note sends users to the explicit ``/skill <name>`` form. Resolved
+    from the eligible catalog (visible, enabled, not revoked, platform/environment/app offered),
+    never merged into any command menu."""
+    from tools.skills_tool import _skill_catalog
+
+    commands: dict[str, dict[str, Any]] = {}
+    for row in _skill_catalog():
+        name, load_name = str(row.get("name") or ""), row.get("load_name")
+        slug = slugify_skill_name(name)
+        if not load_name or not slug or skill_command_collision_note(name) is None:
+            continue
+        skill_md = row.get("path")
+        commands.setdefault(f"/{slug}", {
+            "name": name,
+            "description": str(row.get("description") or f"Invoke the {name} skill"),
+            "skill_identifier": load_name,
+            "skill_md_path": str(skill_md or ""),
+            "skill_dir": str(Path(skill_md).parent) if skill_md else "",
+        })
+    return commands
+
+
+def get_explicit_skill_commands(*, interactive: bool = True) -> dict[str, dict[str, Any]]:
+    """Skill commands an explicit ``/skill <name>`` may load: the table the menus show plus the
+    installed skills a built-in command shadowed (``_omitted_collision_commands``). Command menus,
+    completions and native command registration keep using the narrower table so the built-in
+    keeps its slash command; ``interactive=False`` keeps the filesystem-only base for webhook
+    routes, which never resolve plugin skills."""
+    commands = dict(get_interactive_skill_commands() if interactive else get_skill_commands())
+    for key, info in _omitted_collision_commands().items():
+        commands.setdefault(key, info)
+    return commands
+
+
 def diff_command_snapshots(before: dict[str, str], after: dict[str, str]) -> dict[str, Any]:
     """Diff two {name: description} snapshots into added/removed/unchanged/total.
     Removed entries carry the pre-rescan description (the file may be gone)."""
@@ -945,9 +982,11 @@ def resolve_skill_command_key(command: str, *, interactive: bool = False) -> Opt
 
     Try the exact qualified spelling before the filesystem skill slug fallback,
     where underscores and hyphens are interchangeable for Telegram. Native
-    callers retain the filesystem-only lookup; plugin skills are interactive.
+    callers retain the filesystem-only lookup; plugin skills are interactive,
+    and so are installed skills a built-in command name shadows (the explicit
+    ``/skill <name>`` contract).
     """
-    return resolve_slash_key(command, get_interactive_skill_commands() if interactive else get_skill_commands())
+    return resolve_slash_key(command, get_explicit_skill_commands() if interactive else get_skill_commands())
 
 
 def resolve_slash_key(command: str, table: Mapping[str, Any]) -> Optional[str]:
@@ -965,7 +1004,7 @@ def build_skill_invocation_message(
     cmd_key: str, user_instruction: str = "", task_id: str | None = None, runtime_note: str = "",
 ) -> Optional[str]:
     """Build the user message for a skill slash command, or None if not found."""
-    skill_info = get_interactive_skill_commands().get(cmd_key)
+    skill_info = get_explicit_skill_commands().get(cmd_key)
     loaded = _load_skill_payload(skill_info.get("skill_identifier") or skill_info["skill_dir"], task_id=task_id) if skill_info else None
     if not loaded:
         return None
@@ -1007,7 +1046,7 @@ def build_stacked_skill_invocation_message(
     """Build the user message for a stacked multi-skill slash invocation:
     ``(message, loaded_skill_names, missing_skill_names)``, or ``None`` when no skill loaded.
     Keys come from ``split_stacked_skill_commands``; native callers only ever pass filesystem keys."""
-    commands = get_interactive_skill_commands()
+    commands = get_explicit_skill_commands()
     keys = [k for k in cmd_keys if k]
     loaded_names, missing, _disabled, skill_blocks = _load_skill_blocks(
         keys,

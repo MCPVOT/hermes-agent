@@ -787,11 +787,13 @@ class WebhookAdapter(BasePlatformAdapter):
         """Inject the first matching skill via build_skill_invocation_message() directly — /skill-name slash
         commands would be intercepted by the command parser."""
         try:
-            from agent.skill_commands import build_skill_invocation_message, get_skill_commands
-            skill_cmds = get_skill_commands()
+            from agent.skill_commands import build_skill_invocation_message, get_explicit_skill_commands, resolve_slash_key
+            # Filesystem skills plus the installed ones a built-in command name shadows (never
+            # plugin skills on a webhook); resolve like the slash table: case, ``_``/``-``.
+            skill_cmds = get_explicit_skill_commands(interactive=False)
             for skill_name in skills:
-                cmd_key = f"/{skill_name}"
-                if cmd_key in skill_cmds:
+                cmd_key = resolve_slash_key(skill_name, skill_cmds)
+                if cmd_key is not None:
                     skill_content = build_skill_invocation_message(cmd_key, user_instruction=prompt)
                     if skill_content:
                         return skill_content

@@ -327,14 +327,16 @@ async def _run_runner_command(runner, live, name, arg, kind, shell):
 
 def _skill_directive(name, arg, route):
     """A local session's ``/skill`` (its plugin skills included, as on main's interactive surfaces),
-    stacked ``/skill-a /skill-b do X`` too: built here, so no client loads plugins to resolve one."""
+    stacked ``/skill-a /skill-b do X`` too: built here, so no client loads plugins to resolve one.
+    Installed skills whose slug a built-in command shadows are not in the menus but resolve here
+    by name, as their collision note promises."""
     from agent.i18n import t
     from agent.skill_commands import (
         build_skill_invocation_message, build_stacked_skill_invocation_message,
-        get_interactive_skill_commands, resolve_slash_key, revoked_command_notice, split_stacked_skill_commands,
+        get_explicit_skill_commands, resolve_slash_key, revoked_command_notice, split_stacked_skill_commands,
     )
     from session_rules.turns import describe_skill_invocation
-    skills = get_interactive_skill_commands()
+    skills = get_explicit_skill_commands()
     key = resolve_slash_key(name, skills)
     if key is None:
         if notice := revoked_command_notice(name):  # typed, or what a quick alias points at

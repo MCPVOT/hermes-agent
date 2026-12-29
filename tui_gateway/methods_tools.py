@@ -619,8 +619,11 @@ def _dispatch_bundle(rid, params, session, name, arg):
 def _dispatch_skill(rid, params, session, name, arg):
     with contextlib.suppress(Exception):
         sc = _tools_mod("agent.skill_commands")
-        cmds, key = sc.get_interactive_skill_commands(), f"/{name}".lower()
-        if key in cmds:
+        # Explicit /skill <name>: the menus' table plus skills a built-in command name shadows,
+        # normalized like the table (case, ``_``/``-``).
+        cmds = sc.get_explicit_skill_commands()
+        key = sc.resolve_slash_key(name, cmds)
+        if key is not None:
             # Stacked leading /skill tokens (up to 5, cli.py + gateway parity, #74705): the
             # first token matched above; consume any further leading skill tokens from `arg`,
             # then build one invocation that loads every skill over the remaining instruction.
