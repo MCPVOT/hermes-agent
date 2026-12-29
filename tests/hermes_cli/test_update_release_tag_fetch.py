@@ -62,3 +62,56 @@ def test_an_unfetchable_release_tag_is_reported_never_fatal(tmp_path, capsys, gi
     update_cmd_check.fetch_release_tag(git_cmd, tmp_path, {"release_tag": "v9.9.9"})
 
     assert "Could not fetch the v9.9.9 tag" in capsys.readouterr().out
+
+
+def _release_checkout(tmp_path):
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    (origin / "f").write_text("1")
+    _git(origin, "add", "f")
+    _git(origin, "commit", "-qm", "one")
+    _git(origin, "tag", "v0.22.2")
+    _git(tmp_path, "clone", "-q", str(origin), str(checkout))
+    (origin / "f").write_text("2")
+    _git(origin, "commit", "-qam", "two")
+    _git(origin, "tag", "v0.22.3")
+    return origin, checkout, _git(origin, "rev-parse", "HEAD")
+
+
+def test_release_tag_refspec_travels_with_the_release_fetch(tmp_path, capsys):
+    """#178482: the pinned release tag rides in the same fetch as the release commit, so the
+    follow-up fetch_release_tag finds the tag already there and downloads nothing again."""
+    _origin, checkout, release = _release_checkout(tmp_path)
+    request = {"release_tag": "v0.22.3"}
+
+    refspec = update_cmd_check.release_tag_refspec(["git"], checkout, request)
+    assert refspec == "refs/tags/v0.22.3:refs/tags/v0.22.3"
+
+    _git(checkout, "fetch", "--no-tags", "origin", release, refspec)
+    assert _git(checkout, "rev-parse", "refs/tags/v0.22.3") == release
+    # The tag exists now: no refspec is queued and fetch_release_tag stays silent (no fetch).
+    assert update_cmd_check.release_tag_refspec(["git"], checkout, request) is None
+    update_cmd_check.fetch_release_tag(["git"], checkout, request)
+    assert capsys.readouterr().out == ""
+
+
+def test_release_tag_refspec_is_none_without_a_tag_or_when_it_exists(tmp_path):
+    _origin, checkout, _release = _release_checkout(tmp_path)
+    assert update_cmd_check.release_tag_refspec(["git"], checkout, {}) is None
+    _git(checkout, "fetch", "--no-tags", "origin", "refs/tags/v0.22.3:refs/tags/v0.22.3")
+    assert update_cmd_check.release_tag_refspec(["git"], checkout, {"release_tag": "v0.22.3"}) is None
+
+
+def test_a_missing_remote_tag_only_costs_the_combined_fetch_its_refspec(tmp_path):
+    """A mirror without the tag: the combined fetch fails and the plain commit fetch (the
+    updater's retry) still updates; fetch_release_tag then reports the missing tag."""
+    _origin, checkout, release = _release_checkout(tmp_path)
+    request = {"release_tag": "v9.9.9"}
+    refspec = update_cmd_check.release_tag_refspec(["git"], checkout, request)
+    combined = subprocess.run(["git", "fetch", "--no-tags", "origin", release, refspec],
+                              cwd=checkout, capture_output=True, text=True)
+    assert combined.returncode != 0
+    plain = subprocess.run(["git", "fetch", "--no-tags", "origin", release],
+                           cwd=checkout, capture_output=True, text=True)
+    assert plain.returncode == 0

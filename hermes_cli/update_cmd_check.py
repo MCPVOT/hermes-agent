@@ -280,6 +280,26 @@ def select_apply_target(args, branch: str, request: dict, *, git_cmd, stop) -> t
     return f"origin/{target.branch}", None, False, target.repository
 
 
+def release_tag_refspec(git_cmd: list[str], root: Path, request: dict) -> str | None:
+    """Refspec that brings the pinned release tag in the same fetch as the release commit.
+
+    A tagless ``fetch --no-tags origin <sha>`` creates no ref at the fetched commit, so a
+    separate tag fetch negotiates from older refs and the server sends the release objects a
+    second time (a duplicate pack, #178482). Offering the tag refspec alongside the commit
+    moves both refs in one negotiation. ``None`` when there is no release tag to fetch or the
+    tag already exists locally (an existing tag never moves, the stable pin contract).
+    """
+    tag = request.get("release_tag")
+    if not tag:
+        return None
+    try:
+        if _git(git_cmd, root, ["rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"]).returncode == 0:
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return f"refs/tags/{tag}:refs/tags/{tag}"
+
+
 def fetch_release_tag(git_cmd: list[str], root: Path, request: dict) -> None:
     """Fetch a pinned release's own tag when this checkout lacks it.
 

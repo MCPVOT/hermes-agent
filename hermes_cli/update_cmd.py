@@ -1929,6 +1929,15 @@ def _cmd_update_impl(args, gateway_mode: bool):
             fetch_args = ["fetch", "--no-tags", "origin", target_ref]
         else:
             fetch_args = ["fetch", "origin", _check.tracking_refspec("origin", branch)]
+        # A tagless release fetch leaves no ref at the fetched commit, so the tag fetch that
+        # follows would negotiate from older refs and download the release objects a second
+        # time (#178482). Offer the tag refspec in this fetch instead; a mirror without the tag
+        # still updates, the retry below drops the refspec and fetch_release_tag reports the miss.
+        tag_refspec = None
+        if fetch_args is not None and release_sha and not target_is_head:
+            tag_refspec = _check.release_tag_refspec(git_cmd, _m().PROJECT_ROOT, completion_request)
+            if tag_refspec:
+                fetch_args.append(tag_refspec)
         from hermes_cli.gitlock import fetch_with_partial_clone_recovery, is_partial_clone_pack_objects_crash
         # Marking the unmarked packs clears the git 2.53+ partial-clone pack-objects crash (#124272).
         if fetch_args is None:
@@ -1937,6 +1946,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
             print("→ Fetching updates...")
             fetch_result = fetch_with_partial_clone_recovery(
                 lambda gc, a: _git_run(gc, a, network=True), git_cmd, fetch_args, _m().PROJECT_ROOT)
+            if fetch_result.returncode != 0 and tag_refspec:
+                fetch_result = fetch_with_partial_clone_recovery(
+                    lambda gc, a: _git_run(gc, a, network=True), git_cmd, fetch_args[:-1], _m().PROJECT_ROOT)
         if fetch_result.returncode != 0:
             if is_partial_clone_pack_objects_crash(fetch_result.stderr or ""):
                 print("✗ git still crashed after marking this checkout's packs. See 'Fetch fails with"
