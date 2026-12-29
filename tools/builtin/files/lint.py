@@ -85,6 +85,42 @@ def _file_operand(path: str) -> str:
     return f"./{path}" if path.startswith(("-", "@")) else path
 
 
+_RUST_EDITIONS = frozenset({'2015', '2018', '2021', '2024'})
+
+
+def _read_cargo_toml(path: str) -> Optional[dict]:
+    """Parsed ``Cargo.toml``, or None when absent/unreadable/not valid TOML."""
+    try:
+        with open(path, 'rb') as handle:
+            data = tomllib.load(handle)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _cargo_edition(cargo_path: str) -> Optional[str]:
+    """The Rust edition a crate's ``Cargo.toml`` selects, or None when it does not name one.
+
+    ``edition.workspace = true`` inherits from the enclosing workspace manifest's
+    ``[workspace.package] edition`` (the nearest ancestor Cargo.toml that has one)."""
+    package = (_read_cargo_toml(cargo_path) or {}).get('package')
+    edition = package.get('edition') if isinstance(package, dict) else None
+    if isinstance(edition, dict) and edition.get('workspace') is True:
+        edition = None
+        directory = os.path.dirname(os.path.abspath(cargo_path))
+        while True:
+            workspace = (_read_cargo_toml(os.path.join(directory, 'Cargo.toml')) or {}).get('workspace')
+            inherited = workspace.get('package') if isinstance(workspace, dict) else None
+            if isinstance(inherited, dict) and inherited.get('edition') is not None:
+                edition = inherited.get('edition')
+                break
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+    return edition if isinstance(edition, str) and edition in _RUST_EDITIONS else None
+
+
 def _looks_like_linter_unusable(base_cmd: str, output: str) -> bool:
     """True iff ``output`` from ``base_cmd`` (first word of the linter cmd) says the tool itself couldn't run."""
     patterns = _LINTER_UNUSABLE_PATTERNS.get(base_cmd)
@@ -211,6 +247,10 @@ class Linter:
             base_cmd = linter_cmd.split()[0]
             if not self.shell.has_command(base_cmd):
                 return LintResult(skipped=True, message=f"{base_cmd} not available")
+            if ext == '.rs':
+                edition = self._rustfmt_edition(path)
+                if edition is not None:
+                    linter_cmd = linter_cmd.replace('{file}', f'--edition {edition} {{file}}', 1)
             # Native Windows binaries need C:/... not MSYS /c/... (→ phantom ENOENT).
             result = self.shell.run(linter_cmd.replace("{file}", self.shell.quote_native(_file_operand(path))), timeout=30)
         if result.exit_code != 0 and _looks_like_linter_unusable(base_cmd, result.stdout):
@@ -301,6 +341,32 @@ class Linter:
             return True
         except OSError:
             return False
+
+    def _rustfmt_edition(self, path: str) -> Optional[str]:
+        """The Rust edition rustfmt should check ``path`` under, or None to keep today's command.
+
+        Host-side walk, local backend only: on a remote backend this answers None so the shell
+        linter still runs unchanged — never alter lint on a probe that couldn't answer. A
+        ``rustfmt.toml`` in an ancestor dir owns rustfmt's config (edition included), so the
+        command is left as it is; otherwise the nearest ``Cargo.toml``'s ``[package] edition``
+        (resolving ``edition.workspace = true``) is passed as ``--edition``."""
+        if not self._lsp_local_only():
+            return None
+        try:
+            directory = os.path.dirname(os.path.abspath(path))
+            cargo = None
+            while True:
+                if any(os.path.isfile(os.path.join(directory, name)) for name in ('rustfmt.toml', '.rustfmt.toml')):
+                    return None
+                if cargo is None and os.path.isfile(os.path.join(directory, 'Cargo.toml')):
+                    cargo = os.path.join(directory, 'Cargo.toml')
+                parent = os.path.dirname(directory)
+                if parent == directory:
+                    break
+                directory = parent
+            return _cargo_edition(cargo) if cargo else None
+        except OSError:
+            return None
 
     def _lsp_will_handle(self, path: str) -> bool:
         """True iff a language server will check ``path`` (a runnable binary included), asked for the

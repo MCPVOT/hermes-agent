@@ -479,3 +479,96 @@ def test_managed_node_linter_checks_a_file_named_like_an_option(tmp_path, monkey
 
     assert written.error is None and (work / "--flag.js").read_text(encoding="utf-8") == "const x = 1;\n"
     assert written.lint == {"status": "ok", "output": "checked ./--flag.js"}
+
+
+class _LocalRecordingEnv:
+    """A backend whose files are the host's (so host-side config probes apply); records commands."""
+
+    is_local = True
+    uses_host_filesystem = True
+
+    def __init__(self, cwd):
+        self.cwd = str(cwd)
+        self.commands: list[str] = []
+
+    def execute(self, command, **kwargs):
+        self.commands.append(command)
+        if command.startswith("command -v "):
+            return {"output": "yes\n", "returncode": 0}
+        return {"output": "", "returncode": 0}
+
+
+def _rust_lint(work, *, local=True):
+    """Run the .rs linter on ``work/src/main.rs`` with LSP and trust skips bypassed."""
+    rs = work / "src" / "main.rs"
+    rs.write_text("async fn greet() {}\n\nfn main() {\n    greet();\n}\n", encoding="utf-8")
+    env = _LocalRecordingEnv(work) if local else _FakeRemoteEnv(
+        lambda cmd, _kw: {"output": "yes\n" if cmd.startswith("command -v ") else "", "returncode": 0})
+    ops = ShellFileOperations(env, cwd=str(work))
+    with patch.object(ops.linter, "_lsp_will_handle", return_value=False), \
+         patch.object(ops.linter, "_local_workspace_untrusted", return_value=False):
+        result = ops.linter.check(str(rs))
+    return result, [c for c in env.commands if c.startswith("rustfmt ")]
+
+
+@pytest.mark.parametrize("edition", ["2018", "2021", "2024"])
+def test_rustfmt_infers_the_cargo_package_edition(tmp_path, edition):
+    """A Cargo project without rustfmt.toml must check its files under the manifest's edition:
+    rustfmt's 2015 default rejects `async fn` in an edition-2024 crate."""
+    work = tmp_path / "proj"
+    (work / "src").mkdir(parents=True)
+    (work / "Cargo.toml").write_text(
+        f'[package]\nname = "hw"\nversion = "0.1.0"\nedition = "{edition}"\n', encoding="utf-8")
+    result, commands = _rust_lint(work)
+    assert result.success is True
+    assert len(commands) == 1 and f"--edition {edition}" in commands[0] and "--check" in commands[0]
+
+
+@pytest.mark.parametrize("config_name", ["rustfmt.toml", ".rustfmt.toml"])
+def test_rustfmt_keeps_today_command_when_rustfmt_config_owns_the_edition(tmp_path, config_name):
+    """A rustfmt.toml (any ancestor dir) already controls rustfmt's config — the command is unchanged."""
+    work = tmp_path / "proj"
+    (work / "src").mkdir(parents=True)
+    (work / "Cargo.toml").write_text(
+        '[package]\nname = "hw"\nversion = "0.1.0"\nedition = "2024"\n', encoding="utf-8")
+    (work / config_name).write_text("max_width = 100\n", encoding="utf-8")
+    _, commands = _rust_lint(work)
+    assert len(commands) == 1 and "--edition" not in commands[0] and commands[0].startswith("rustfmt --check ")
+
+
+@pytest.mark.parametrize("cargo", [
+    None,                                                                    # no Cargo.toml at all
+    '[package]\nname = "hw"\nversion = "0.1.0"\n',                           # Cargo's 2015 default
+    '[package]\nname = "hw"\nversion = "0.1.0"\nedition = "2030"\n',         # not a rustfmt edition
+    '[package\nname = "hw"\n',                                               # unparseable TOML
+], ids=["no-cargo", "edition-absent", "unknown-edition", "broken-toml"])
+def test_rustfmt_keeps_today_command_without_a_usable_manifest_edition(tmp_path, cargo):
+    work = tmp_path / "proj"
+    (work / "src").mkdir(parents=True)
+    if cargo is not None:
+        (work / "Cargo.toml").write_text(cargo, encoding="utf-8")
+    _, commands = _rust_lint(work)
+    assert len(commands) == 1 and "--edition" not in commands[0]
+
+
+def test_rustfmt_inherits_the_workspace_package_edition(tmp_path):
+    """`edition.workspace = true` resolves from the ancestor Cargo.toml's `[workspace.package]`."""
+    root = tmp_path / "ws"
+    member = root / "crates" / "member"
+    (member / "src").mkdir(parents=True)
+    (root / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/member"]\n\n[workspace.package]\nedition = "2021"\n', encoding="utf-8")
+    (member / "Cargo.toml").write_text(
+        '[package]\nname = "member"\nversion = "0.1.0"\nedition.workspace = true\n', encoding="utf-8")
+    _, commands = _rust_lint(member)
+    assert len(commands) == 1 and "--edition 2021" in commands[0]
+
+
+def test_rustfmt_remote_backend_keeps_today_command(tmp_path):
+    """A backend whose files are not the host's cannot see the Cargo.toml: never guess an edition."""
+    work = tmp_path / "proj"
+    (work / "src").mkdir(parents=True)
+    (work / "Cargo.toml").write_text(
+        '[package]\nname = "hw"\nversion = "0.1.0"\nedition = "2024"\n', encoding="utf-8")
+    _, commands = _rust_lint(work, local=False)
+    assert len(commands) == 1 and "--edition" not in commands[0]
