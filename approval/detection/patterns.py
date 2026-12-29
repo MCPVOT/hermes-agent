@@ -1474,6 +1474,48 @@ def _deobfuscate_shell_word_for_detection(word: str) -> str:
     return _parser_budget.memo(_deobfuscate_shell_word, word)
 
 
+# Command names the dangerous and hardline rules key on as literal command words. A glob in the
+# command word is expanded by the shell before it runs the program (`/bin/r[m] -rf /` runs
+# `/bin/rm -rf /`, #174817); add a name here when a rule anchors on a new command word.
+_GLOB_COMMAND_NAMES = (
+    "rm", "rm.exe", "mkfs", "dd", "kill", "killall", "pkill", "shutdown", "reboot", "halt",
+    "poweroff", "init", "telinit", "systemctl", "chmod", "chown", "shred", "truncate", "docker",
+    "hermes", "diskpart", "format", "cipher", "vssadmin", "wbadmin", "bcdedit", "reg", "regedit",
+    "setx", "icacls", "taskkill", "sc", "xargs", "find", "socat", "nc", "ncat", "netcat",
+)
+
+
+def _command_name_split(word: str) -> tuple[str, str]:
+    """``(directory prefix including its separator, command name)`` of a command word."""
+    cut = max(word.rfind("/"), word.rfind("\\"))
+    return (word[:cut + 1], word[cut + 1:]) if cut >= 0 else ("", word)
+
+
+def _glob_command_word(word: str, deobfuscated: str) -> str | None:
+    """*deobfuscated* with an UNQUOTED glob in its command NAME resolved to the dangerous command
+    the glob can expand to, else None.
+
+    Bash expands the glob before exec (`/bin/r[m] -rf /` runs `/bin/rm -rf /`) while the rules match
+    the literal name. `*` is read the safe way: it can match any of those names. A quoted glob
+    (`'/bin/r[m]'`) is a literal file name, not a glob, and stays as written.
+    """
+    if not any(kind == "char" and quote is None and word[i] in "*?[" for kind, i, _, quote in _scan_shell(word)):
+        return None
+    head, name = _command_name_split(deobfuscated)
+    if not any(c in name for c in "*?["):
+        return None
+    target = next((t for t in _GLOB_COMMAND_NAMES if fnmatch.fnmatchcase(t, name.lower())), None)
+    return f"{head}{target}" if target else None
+
+
+def _command_word_for_detection(word: str) -> str:
+    """How the detection passes should read a command-position word: quoting/escaping/simple
+    expansions undone, and an unquoted glob in the command name resolved to the dangerous command it
+    can expand to (#174817)."""
+    deobfuscated = _deobfuscate_shell_word_for_detection(word)
+    return _glob_command_word(word, deobfuscated) or deobfuscated
+
+
 def _deobfuscate_shell_word(word: str) -> str:
     if brace := _BRACE_ALTERNATION_RE.fullmatch(word):
         return brace.group(1).replace(",", " ")
@@ -1713,8 +1755,8 @@ def _single_command_detection_variants(
     # backtick word and the command inside it), so apply them sorted; spans overlapping an applied
     # one wait for the next round, one combined variant per nesting level.
     pending = sorted(
-        ((word_start, word_end, deobfuscated) for word_start, word_end, word in _iter_shell_command_word_spans(normalized)
-         if (deobfuscated := _deobfuscate_shell_word_for_detection(word)) and deobfuscated != word),
+        ((word_start, word_end, resolved) for word_start, word_end, word in _iter_shell_command_word_spans(normalized)
+         if (resolved := _command_word_for_detection(word)) and resolved != word),
         key=lambda span: span[:2],
     )
     while pending:
