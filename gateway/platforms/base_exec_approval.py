@@ -282,22 +282,39 @@ def audience_suffix(adapter: Any, audience: str) -> str:
     return adapter._EA_DEADLINE_PREFIX + adapter._ea_escape(audience) if audience else ""
 
 
+def render_exec_approval_with_reason(adapter: Any, command: str, description: str, smart_denied: bool,
+                                     full_command_shown: bool, audience: str = "") -> tuple[str, bool, bool]:
+    """``(card text, command_truncated, reason_truncated)``: :func:`render_exec_approval` plus whether the
+    "why it was flagged" reason was shortened to fit the card (#176956). A schedule card has no reason
+    line — its body is the job, which ``command_truncated`` already covers."""
+    if is_schedule_kind():
+        text, truncated = _render_schedule_approval(adapter, command, smart_denied, full_command_shown, audience)
+        return text, truncated, False
+    text, truncated, _, reason_cut = _render_card(
+        adapter, command, description, smart_denied, full_command_shown, audience)
+    return text, truncated, reason_cut
+
+
 def render_exec_approval(adapter: Any, command: str, description: str, smart_denied: bool,
                          full_command_shown: bool, audience: str = "") -> tuple[str, bool]:
     """``(card text, truncated)`` for ``adapter``'s markup. A preview that cannot hold the whole command
     says so in the card: where the full command was sent just before it (``full_command_shown``), or
-    that only Deny is offered because it could not be (#62359). *audience* names who may answer."""
-    if is_schedule_kind():
-        return _render_schedule_approval(adapter, command, smart_denied, full_command_shown, audience)
-    text, truncated, _ = _render_card(adapter, command, description, smart_denied, full_command_shown, audience)
+    that only Deny is offered because it could not be (#62359). *audience* names who may answer.
+    ``truncated`` is the command preview only; a shortened reason is reported by
+    :func:`render_exec_approval_with_reason` (#176956)."""
+    text, truncated, _ = render_exec_approval_with_reason(
+        adapter, command, description, smart_denied, full_command_shown, audience)
     return text, truncated
 
 
 def _render_card(adapter: Any, command: str, description: str, smart_denied: bool,
-                 full_command_shown: bool, audience: str = "") -> tuple[str, bool, str]:
-    """Return the fitted reason separately: the command may itself contain the reason."""
+                 full_command_shown: bool, audience: str = "") -> tuple[str, bool, str, bool]:
+    """Return the fitted reason (the command may itself contain the reason) and whether fitting cut it."""
+    whole_reason = str(description or "")
+    description = whole_reason
     if adapter._EA_REASON_BUDGET:
-        description = adapter._ea_fit(str(description or ""), adapter._EA_REASON_BUDGET)
+        description = adapter._ea_fit(whole_reason, adapter._EA_REASON_BUDGET)
+    reason_cut = description != whole_reason
     key = "truncated_full_above" if full_command_shown else "truncated_deny_only"
     cut_notice = "\n\n" + adapter._ea_escape(t(f"gateway.exec_approval.{key}", total=len(command)))
     capped = bool(adapter._EA_CARD_CAP)
@@ -306,7 +323,8 @@ def _render_card(adapter: Any, command: str, description: str, smart_denied: boo
     who_len = adapter.message_len_fn(who) if capped and who else 0
     if capped:  # the reason gives way first: the deadline line and the cut notice always stay on the card
         room = adapter._exec_approval_cmd_budget("", smart_denied) - who_len - adapter.message_len_fn(cut_notice)
-        description = adapter._ea_fit(str(description or ""), max(0, room - _EA_MIN_PREVIEW - len("...")))
+        description = adapter._ea_fit(description, max(0, room - _EA_MIN_PREVIEW - len("...")))
+        reason_cut = reason_cut or description != whole_reason
     # A ``` inside the shown preview would close a markdown fence early; a longer fence holds it, and its
     # extra backticks come out of the preview budget.
     base = adapter._exec_approval_cmd_budget(description, smart_denied) - who_len
@@ -328,7 +346,7 @@ def _render_card(adapter: Any, command: str, description: str, smart_denied: boo
             f"{code_open}{adapter._ea_escape(preview)}{code_close}"
             f"{adapter._EA_REASON_LABEL}{adapter._ea_escape(description)}{notice}"
             f"{adapter._ea_deadline_line()}{who}")
-    return (text + adapter._EA_SMART_DENY_LINE if smart_denied else text), truncated, description
+    return (text + adapter._EA_SMART_DENY_LINE if smart_denied else text), truncated, description, reason_cut
 
 
 def with_why(description: str, why: str) -> str:
@@ -345,7 +363,7 @@ def card_reason_with_why(adapter: Any, command: str, description: str, why: str,
     full = with_why(description, why)
     if not why or getattr(type(adapter), "_EA_HEADER", None) is None:
         return full
-    _, truncated, fitted = _render_card(adapter, command, full, smart_denied, True, audience)
+    _, truncated, fitted, _ = _render_card(adapter, command, full, smart_denied, True, audience)
     return full if not truncated and fitted == full else description
 
 
@@ -379,15 +397,18 @@ def _render_schedule_approval(adapter: Any, body: str, smart_denied: bool,
 
 
 async def card_shows_whole_command(adapter: Any, chat_id: str, session_key: str, request_id: Optional[str],
-                                   command: str, metadata: Optional[dict], truncated: bool) -> bool:
-    """Lift a request's Deny-only mark once the user can read the whole command: on the card itself, or
-    (for a truncated preview) in a full-command send ahead of it. The request was created Deny-only, so a
-    tap that lands before this, or during the send, can only deny it; on any failure (or a raise) the
-    mark stays."""
+                                   command: str, metadata: Optional[dict], truncated: bool, *,
+                                   reason: str = "", reason_truncated: bool = False) -> bool:
+    """Lift a request's Deny-only mark once the user can read what the gate rendered: the whole command and
+    the whole flagged reason, on the card itself or in a send ahead of it (a cut command, a cut reason #176956).
+    The request was created Deny-only, so a tap that lands before this, or during the send, can only deny it;
+    on any failure (or a raise) the mark stays."""
     from approval.gate import restrict_gateway_approval_card_to_deny
-    if truncated:
+    if truncated or reason_truncated:
         restrict_gateway_approval_card_to_deny(session_key, request_id)  # a re-render starts Deny-only too
-        if not await send_full_command(adapter, chat_id, command, metadata):
+        if truncated and not await send_full_command(adapter, chat_id, command, metadata):
+            return False
+        if reason_truncated and not await send_full_reason(adapter, chat_id, reason, metadata):
             return False
     restrict_gateway_approval_card_to_deny(session_key, request_id, restricted=False)
     return True
@@ -422,6 +443,20 @@ async def send_full_command(adapter: Any, chat_id: str, command: str, metadata: 
     if adapter.format_message(content).count("```") > 2 or send_cannot_prove_whole(adapter, chat_id, content):
         return False
     # A mid-turn send: unmarked, a stream-is-the-message adapter seals the live response with it.
+    result = await adapter.send(chat_id, content, metadata={**(metadata or {}), "_interim_send": True})
+    raw = getattr(result, "raw_response", None)
+    clipped = isinstance(raw, dict) and bool(raw.get("warnings") or raw.get("partial_overflow"))
+    return bool(getattr(result, "success", False)) and not clipped
+
+
+async def send_full_reason(adapter: Any, chat_id: str, reason: str, metadata: Optional[dict]) -> bool:
+    """Send the whole flagged reason ahead of a card that had to shorten it (#176956). False when the
+    platform cannot be proven to deliver it whole, or a chunk failed: the card then stays Deny-only —
+    nobody unlocks Approve over a reason whose tail (who a message goes to, which file, an amount) they
+    cannot read. Plain text, not fenced: the reason is Hermes' own prose, not something copied or run."""
+    content = str(reason or "")
+    if send_cannot_prove_whole(adapter, chat_id, content):
+        return False
     result = await adapter.send(chat_id, content, metadata={**(metadata or {}), "_interim_send": True})
     raw = getattr(result, "raw_response", None)
     clipped = isinstance(raw, dict) and bool(raw.get("warnings") or raw.get("partial_overflow"))

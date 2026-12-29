@@ -436,7 +436,8 @@ from gateway.platforms.base_delivery_ledger import (
 from gateway.platforms.base_exec_approval import (  # approval_kind(_scope) / is_schedule_kind / ea_key / ea_t / code_fence: published to adapters
     approval_expired_text, approval_kind, is_schedule_kind, approval_timeout_seconds, approval_kind_scope, ea_action_labels, ea_default_reason_text, ea_header_text, ea_key, ea_t,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
-    card_shows_whole_command, code_fence, render_exec_approval, ExecApprovalPrompt)
+    card_shows_whole_command, code_fence, render_exec_approval, render_exec_approval_with_reason,
+    ExecApprovalPrompt)
 from gateway.platforms.base_streaming_tts import (
     AudioFormat, StreamingTTSHandle, streaming_tts_should_skip_whole_file, streaming_tts_turn_key)
 from agent.secret_scope import is_multiplex_active
@@ -2643,16 +2644,19 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     ) -> SendResult:
         """Interactive exec-approval prompt; a press resolves via ``approval.gate.resolve_gateway_approval``.
         Text and choice set are shared; adapters render them natively in ``_send_exec_approval_prompt``.
-        A preview that cannot hold the whole command is preceded by the full command; when that cannot
-        be sent, the card offers Deny only — nobody approves a command they could not read."""
+        A preview that cannot hold the whole command is preceded by the full command, and a flagged reason
+        the card had to shorten is preceded by the whole reason (#176956); when either cannot be sent, the
+        card offers Deny only — nobody approves what they could not read."""
         description = ea_default_reason_text() if description is None else description
         command = str(command or "")
         actions = self._exec_approval_actions(
             allow_permanent=allow_permanent, allow_session=allow_session, smart_denied=smart_denied)
-        text, truncated = render_exec_approval(self, command, description, smart_denied, True, audience)
-        # The request was created Deny-only; Approve goes live once the card or the full command shows it whole.
-        if not await card_shows_whole_command(self, chat_id, session_key, request_id, command, metadata, truncated):
-            text = render_exec_approval(self, command, description, smart_denied, False, audience)[0]
+        text, truncated, reason_cut = render_exec_approval_with_reason(
+            self, command, description, smart_denied, True, audience)
+        # The request was created Deny-only; Approve goes live once the card or the sends ahead show it whole.
+        if not await card_shows_whole_command(self, chat_id, session_key, request_id, command, metadata, truncated,
+                                              reason=description, reason_truncated=reason_cut):
+            text = render_exec_approval_with_reason(self, command, description, smart_denied, False, audience)[0]
             actions = [row for row in actions if row[1] == "deny"]
         return await self._send_exec_approval_prompt(ExecApprovalPrompt(
             chat_id=chat_id, session_key=session_key, metadata=metadata, command=command, description=description,
