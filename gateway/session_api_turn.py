@@ -46,8 +46,25 @@ class AdmissionQueued(AuthorityRefusal):
 
 
 def api_settings(authority, ref):
+    """The session's saved API turn settings; no row is no settings, a damaged row is refused.
+
+    The saved object can carry the room dispatch and execution policy ``check_api_settings``
+    enforces: a row that no longer parses (or is no JSON object) cannot say whether the session
+    is bound to one, so it is a store fault rather than the default settings — the answer
+    ``session_ancillary.control_snapshot`` gives a damaged goal/loop/heartbeat row.
+    """
     saved = authority_persistence(authority).state_meta.get(_SETTINGS_PREFIX + ref.session_id)
-    return json.loads(saved) if saved else {}
+    if not saved:
+        return {}
+    try:
+        settings = json.loads(saved)
+    except (TypeError, ValueError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='api_settings',
+                               detail='the saved API turn settings are not valid JSON') from exc
+    if not isinstance(settings, dict):
+        raise AuthorityRefusal('storage_unavailable', field='api_settings',
+                               detail='the saved API turn settings are not a JSON object')
+    return settings
 
 
 def check_api_turn(authority, ref, payload):
