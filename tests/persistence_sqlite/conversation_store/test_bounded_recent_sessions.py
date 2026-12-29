@@ -240,3 +240,28 @@ def test_bounded_recent_deadline_interrupts_sqlite(db):
     # The progress handler is removed in finally: the same connection remains
     # usable after cancellation instead of poisoning subsequent gateway reads.
     assert get_session(db, "session-0")["id"] == "session-0"
+
+
+@pytest.mark.parametrize("shape", ["candidate", "compression-child"])
+def test_a_corrupt_model_config_does_not_abort_the_bounded_recent_browse(db, shape):
+    """A corrupt ``sessions.model_config`` cell is neutralized damage (``_parse_model_config`` reads it
+    as {}), and the candidate filter already guards it with ``json_valid``. The compression-edge
+    predicate must read it the same way instead of raising ``malformed JSON`` out of the browse."""
+    now = time.time()
+    create_session(db, "healthy", source="cli")
+    _set_activity(db, "healthy", now)
+    if shape == "candidate":
+        create_session(db, "corrupt", source="cli")
+        _set_activity(db, "corrupt", now + 1)
+        db._conn.execute("UPDATE sessions SET model_config = '{bad' WHERE id = 'corrupt'")
+    else:
+        create_session(db, "root", source="cli")
+        end_session(db, "root", "compression")
+        create_session(db, "child", source="cli", parent_session_id="root")
+        _set_activity(db, "child", now + 2)
+        db._conn.execute("UPDATE sessions SET model_config = '{bad' WHERE id = 'child'")
+    db._conn.commit()
+
+    rows = list_recent_sessions_bounded(db, limit=5)
+
+    assert "healthy" in [row["id"] for row in rows]
