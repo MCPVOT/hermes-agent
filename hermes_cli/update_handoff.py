@@ -13,6 +13,7 @@ without regenerating the frozen surface and proving no shipped release loads it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -25,25 +26,47 @@ from typing import Any
 POST_SWAP_ENV = "HERMES_UPDATE_POST_SWAP"
 
 
+class HandoffCorrupt(ValueError):
+    """A post-swap hand-off that cannot be read as the JSON object the takeover needs.
+
+    Raised instead of a bare ``JSONDecodeError``/``OSError`` so the continuation can name the file
+    and tell the user what to do (#165424); a ``ValueError`` so existing catchers still work."""
+
+
 def is_post_swap_child() -> bool:
     return os.environ.get(POST_SWAP_ENV) == "1"
 
 
 def write_handoff(payload: dict[str, Any]) -> Path:
-    """Persist the post-swap payload beside the receipts (the ROOT home); returns its path."""
+    """Persist the post-swap payload beside the receipts (the ROOT home); returns its path.
+
+    Staged under a hidden name and renamed into place, so an update killed mid-write can never leave
+    a truncated hand-off at the path the next continuation reads (#165424).
+    """
     from hermes_constants import get_default_hermes_root
 
     directory = get_default_hermes_root() / "logs" / "update_receipts"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"post_swap_{os.getpid()}.json"
-    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    staging = path.with_name(f".{path.name}.tmp")
+    try:
+        staging.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        os.replace(staging, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staging.unlink()
+        raise
     return path
 
 
 def read_handoff(path: str | Path) -> dict[str, Any]:
-    payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    """The hand-off payload at *path*; :class:`HandoffCorrupt` when it is not a readable JSON object."""
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:  # ValueError covers JSONDecodeError and UnicodeDecodeError
+        raise HandoffCorrupt(f"post-swap hand-off {path} could not be read as JSON: {exc}") from exc
     if not isinstance(payload, dict):
-        raise ValueError(f"post-swap hand-off {path} is not a JSON object")
+        raise HandoffCorrupt(f"post-swap hand-off {path} is not a JSON object (got {type(payload).__name__})")
     return payload
 
 
@@ -105,19 +128,29 @@ def _takeover_request(payload: dict[str, Any], argv_tail: list[str] | None) -> d
     return request
 
 
+def _remove_handoff(path: str | Path) -> None:
+    """Drop a hand-off file once it is read or found corrupt (it may already be gone)."""
+    with contextlib.suppress(OSError):
+        Path(path).unlink()
+
+
 def _continue_legacy_post_swap(handoff_path: str | Path, *, argv_tail: list[str]) -> int:
     """Complete the command shape shipped before PM owned source updates.
 
     Those releases start the replacement checkout as ``hermes update <flags>
     --post-swap FILE``. The replacement bootstrap calls this before importing
     its PM or CLI graph, then the existing takeover child prepares and finishes
-    the update entirely on replacement code.
+    the update entirely on replacement code. A hand-off the child cannot read is dropped and
+    reported in one line (exit code 1): a retry must not die on the same file (#165424).
     """
-    payload = read_handoff(handoff_path)
     try:
-        Path(handoff_path).unlink()
-    except OSError:
-        pass
+        payload = read_handoff(handoff_path)
+    except HandoffCorrupt as exc:
+        _remove_handoff(handoff_path)
+        print(f"hermes update: {exc}", file=sys.stderr)
+        print("The code update is applied. Run `hermes update` again to finish it.", file=sys.stderr)
+        return 1
+    _remove_handoff(handoff_path)
     from hermes_cli._old_updater import _run_child
 
     code, _completed = _run_child(_takeover_request(payload, argv_tail))
