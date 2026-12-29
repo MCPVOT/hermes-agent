@@ -352,6 +352,29 @@ def _advertises_turn_clock(adopted):
     return isinstance(adopted, dict) and adopted.get('turn_clock') is True
 
 
+def _load_journal(path):
+    """Read the outbox journal, refusing any corrupt or malformed shape as ``outbox_corrupt``.
+
+    A truncated, non-object or wrongly-typed ``pending.json`` cannot be replayed, and the
+    constructor must refuse it the way it refuses the other outbox failures instead of leaking a
+    raw JSONDecodeError / TypeError / KeyError. IO and permission errors keep propagating.
+    """
+    try:
+        journal = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkerPersistenceError('outbox_corrupt') from exc
+    if (not isinstance(journal, dict)
+            or not isinstance(journal.get('scope'), dict)
+            or type(journal.get('next_sequence')) is not int
+            or not isinstance(journal.get('pending'), list)
+            or not all(isinstance(entry, dict) and type(entry.get('sequence')) is int
+                       and isinstance(entry.get('operation'), str)
+                       and isinstance(entry.get('payload'), dict)
+                       for entry in journal['pending'])):
+        raise WorkerPersistenceError('outbox_corrupt')
+    return journal
+
+
 class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycleMixin):
     """Synchronous durable results with a private byte-bounded retry journal.
 
@@ -398,7 +421,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             if self.path.exists():
                 if self.path.stat().st_size > max_bytes:
                     raise WorkerPersistenceError('outbox_full')
-                self.journal = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                self.journal = _load_journal(self.path)
                 reconciled = self.journal['scope'] != self.scope
                 if reconciled:
                     self._reconcile_adopted(adopted)

@@ -39,6 +39,43 @@ def test_outbox_freezes_failed_payload_and_reopens_exclusively(tmp_path):
         restored.close()
 
 
+@pytest.mark.parametrize('raw', [
+    b'{bad',
+    b'[]',
+    b'{}',
+    b'\xff\xfe\x00',
+    b'{"scope": [], "next_sequence": 1, "pending": []}',
+    b'{"scope": {}, "next_sequence": "1", "pending": []}',
+    b'{"scope": {}, "next_sequence": 1, "pending": {}}',
+    b'{"scope": {}, "next_sequence": 1}',
+    b'{"scope": {}, "next_sequence": 1, "pending": [{}]}',
+], ids=['truncated', 'list', 'empty-object', 'not-utf8', 'list-scope', 'str-sequence',
+        'dict-pending', 'missing-pending', 'empty-entry'])
+def test_corrupt_outbox_journal_refuses_with_worker_persistence_error(tmp_path, raw):
+    """A truncated, non-object or wrongly-shaped pending.json is a dead outbox, not a
+    JSONDecodeError/TypeError/KeyError escaping the worker constructor."""
+    outbox = tmp_path / 'outbox'
+    outbox.mkdir()
+    (outbox / 'pending.json').write_bytes(raw)
+    with pytest.raises(WorkerPersistenceError, match='outbox_corrupt'):
+        RuntimeSessionStore(lambda *a, **k: {}, {'session_id': 's'}, outbox)
+
+
+def test_corrupt_outbox_refusal_releases_the_outbox_lock(tmp_path):
+    outbox = tmp_path / 'outbox'
+    outbox.mkdir()
+    (outbox / 'pending.json').write_text('{bad', encoding='utf-8')
+    with pytest.raises(WorkerPersistenceError, match='outbox_corrupt'):
+        RuntimeSessionStore(lambda *a, **k: {}, {'session_id': 's'}, outbox)
+    (outbox / 'pending.json').write_text(
+        json.dumps({'scope': {'session_id': 's'}, 'next_sequence': 1, 'pending': []}), encoding='utf-8')
+    store = RuntimeSessionStore(lambda *a, **k: {}, {'session_id': 's'}, outbox)
+    try:
+        assert store.journal['pending'] == []
+    finally:
+        store.close()
+
+
 @pytest.mark.platforms('posix')
 def test_outbox_has_private_posix_mode(tmp_path):
     store = RuntimeSessionStore(lambda *a, **k: {}, {'session_id': 's'}, tmp_path / 'private')
