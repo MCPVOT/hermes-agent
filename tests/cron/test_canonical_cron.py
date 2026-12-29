@@ -2,6 +2,8 @@
 import asyncio
 from contextlib import asynccontextmanager
 
+import pytest
+
 from cron import scheduler
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
@@ -79,3 +81,41 @@ def test_lost_cron_ack_retains_identity_instead_of_reporting_failure(tmp_path, m
     records = list((get_hermes_home() / 'cron' / 'admissions').glob('*.json'))
     assert len(records) == 1
     assert json.loads(records[0].read_text())['params']['request_id'] == 'fire'
+
+
+@pytest.mark.parametrize('raw', [
+    b'{bad',
+    b'[]',
+    b'{}',
+    b'\xff\xfe\x00',
+    b'{"params": []}',
+    b'{"params": {"job_id": "job"}}',
+], ids=['truncated', 'list', 'empty-object', 'not-utf8', 'params-list', 'params-missing-request'])
+def test_corrupt_admission_journal_refuses_with_cron_execution_unknown(tmp_path, raw):
+    """Unreadable fire evidence is CronExecutionUnknown, never a raw JSONDecodeError/TypeError/KeyError."""
+    from cron.scheduler_authority import CronExecutionUnknown, journal_path, run_canonical_job
+    journal = journal_path('job', 'fire')
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_bytes(raw)
+    with pytest.raises(CronExecutionUnknown, match='cron admission journal corrupt'):
+        run_canonical_job({'id': 'job'}, execution_id='fire')
+
+
+def test_unknown_admission_pause_survives_a_corrupt_journal(tmp_path, monkeypatch):
+    """A corrupt journal must not turn the unknown-admission pause path into a raw parse error:
+    the job still pauses and its attempt is booked unknown, never failed or re-fired."""
+    from cron import executions, jobs, scheduler, scheduler_authority
+    with jobs.use_cron_store(tmp_path / 'cron-store'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        fire = executions.create_execution(job['id'], source='test')['id']
+        journal = scheduler_authority.journal_path(job['id'], fire)
+
+        def run_job(job, **kwargs):
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_bytes(b'{bad')
+            raise scheduler_authority.CronExecutionUnknown('Cron execution unverified: owner lost')
+
+        monkeypatch.setattr(scheduler, 'run_job', run_job)
+        assert scheduler._run_one_job_body(dict(jobs.get_job(job['id']), execution_id=fire)) is False
+        assert jobs.get_job(job['id'])['state'] == 'paused'
+        assert executions.get_execution(fire)['status'] == 'unknown'

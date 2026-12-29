@@ -2,8 +2,11 @@
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -36,6 +39,24 @@ def journal_path(job_id, request_id):
     return get_hermes_home() / 'cron' / 'admissions' / (key + '.json')
 
 
+def _read_journal(path):
+    """Parse an admission journal; unreadable fire evidence is a ``CronExecutionUnknown``.
+
+    A truncated, non-object or wrongly-shaped journal cannot prove whether the owner admitted the
+    fire, so it is refused the way the module refuses every unverified admission instead of
+    leaking a raw JSONDecodeError / TypeError / KeyError to the firer or the recovery sweep.
+    """
+    try:
+        record = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CronExecutionUnknown(f'cron admission journal corrupt: {path}') from exc
+    params = record.get('params') if isinstance(record, dict) else None
+    if (not isinstance(params, dict) or not isinstance(params.get('job_id'), str)
+            or not isinstance(params.get('request_id'), str)):
+        raise CronExecutionUnknown(f'cron admission journal corrupt: {path}')
+    return record
+
+
 def _pause_identity(paused):
     """The exact pause this recovery uncertainty caused, so only that pause is ever lifted."""
     return {'paused_at': paused.get('paused_at'), 'reason': paused.get('paused_reason')} if paused else True
@@ -55,7 +76,13 @@ def pause_for_unknown(job_id, execution_id, reason):
     paused = pause_job(job_id, reason=reason)
     journal = journal_path(job_id, execution_id)
     if paused and journal.exists():
-        record = json.loads(journal.read_text(encoding='utf-8-sig'))
+        try:
+            record = _read_journal(journal)
+        except CronExecutionUnknown:
+            # Unreadable fire evidence cannot carry this pause's identity: the pause stands, and
+            # receipt recovery defers the journal, so nothing is booked as failed or re-fired.
+            logger.warning('Cron pause not recorded on an unreadable admission journal: %s', journal)
+            return
         record['pause_recorded'] = _pause_identity(paused)
         atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
 
@@ -97,7 +124,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     journal = journal_path(params['job_id'], params['request_id'])
     record: dict[str, Any] = {'params': params, 'receipt': None}
     if journal.exists():
-        record = json.loads(journal.read_text(encoding='utf-8-sig'))
+        record = _read_journal(journal)
         if record['params'] != params:
             raise CronExecutionUnknown('cron admission identity conflict')
     attempted = journal.exists()
@@ -257,7 +284,7 @@ def reconcile_pending(*, allow_connect=True):
     root = get_hermes_home() / 'cron' / 'admissions'
     for journal in sorted(root.glob('*.json')):
         try:
-            record = json.loads(journal.read_text(encoding='utf-8-sig'))
+            record = _read_journal(journal)
             params = record['params']
             if journal != journal_path(params['job_id'], params['request_id']):
                 raise ValueError('cron journal identity conflict')
