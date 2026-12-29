@@ -391,6 +391,8 @@ class MessageEvent:
 
     def absorb_debounced_text(self, other: "MessageEvent") -> None:
         """This held (debounced) turn now carries *other*'s text as well."""
+        from gateway.burst_members import record_member
+        record_member(self, other)  # identity rides the merge into admission (#177881)
         if other.text:
             self.text = f"{self.text}\n{other.text}" if self.text else other.text
         self.allow_gateway_control = self.allow_gateway_control and other.allow_gateway_control

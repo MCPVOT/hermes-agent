@@ -70,9 +70,13 @@ def _native_metadata(event):
 
 def _adapter_event(event, **changes):
     """An adapter's event at the envelope boundary: an absent media list (``None``) is no media.
-    Any other non-list still reaches ``_validate_native`` and refuses."""
+    Any other non-list still reaches ``_validate_native`` and refuses. The burst members a merge
+    recorded travel with the copy (#177881)."""
     changes.update({name: [] for name in _MEDIA_FIELDS if getattr(event, name) is None})
-    return _drop_remote_media(replace(event, **changes) if changes else event)
+    boundary = _drop_remote_media(replace(event, **changes) if changes else event)
+    if boundary is not event and (members := getattr(event, "_burst_members", None)):
+        boundary._burst_members = members
+    return boundary
 
 
 def _drop_remote_media(event):
@@ -314,6 +318,12 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
                                  media_text_inlined=list(event.media_text_inlined))
         if any(event.media_filenames):  # absent when unnamed: older admissions keep their fingerprint
             envelope['event']['media_filenames'] = list(event.media_filenames)
+    # A merged burst carries every provider message it absorbed, so a replay grouped differently
+    # dedupes per message instead of per head id (#177881). A single message omits the field:
+    # its payload and digest are what they always were.
+    from gateway.burst_members import is_merged
+    if is_merged(event):
+        envelope['burst_members'] = [dict(member) for member in event._burst_members]
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}

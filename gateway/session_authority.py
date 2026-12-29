@@ -931,6 +931,18 @@ class SessionAuthority:
             with self._raw_lock:
                 self._raw_publishing += 1
         try:
+            # A merged burst's provider messages are deduped one by one against the ledger: members
+            # an earlier row already covers are dropped before the rest are joined again, and a
+            # replay of wholly committed input returns that row's receipt instead of conflicting
+            # under the head id (#177881).
+            from gateway.burst_members import filter_payload
+            request_id, payload, admitted_before = filter_payload(
+                payload, store.admissions.match(principal_id=principal_id, session_id=session_id),
+                request_id=request_id)
+            if admitted_before is not None:
+                drop_capture_lease()
+                release_unheld_media(store, fresh, retain_history=False)
+                return admission_row(admitted_before)
             payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
                                              request_id=request_id, payload=payload, raw=raw)
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.

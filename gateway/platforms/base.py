@@ -1641,6 +1641,8 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         # A photo burst always absorbs; otherwise merge only when media is involved on either
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
+            from gateway.burst_members import record_member
+            record_member(existing, event)  # identity rides the merge into admission (#177881)
             if both_photo or incoming_has_media:
                 existing.extend_media(event)
                 existing.media_text_inlined.extend(incoming_inline_flags)
@@ -1656,6 +1658,8 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
             return
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
+            from gateway.burst_members import record_member
+            record_member(existing, event)  # identity rides the merge into admission (#177881)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             existing.absorb_turn_input(event)
@@ -2344,6 +2348,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if existing is None:
             existing = self._pending_text_batches[key] = event
         else:
+            from gateway.burst_members import record_member
+            record_member(existing, event)  # identity rides the merge into admission (#177881)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             if event.media_urls:
