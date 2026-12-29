@@ -481,3 +481,63 @@ def test_set_and_append_notes(deck, workdir):
     run("pptx_edit.py", str(edited), "--append-notes", "0", "Second line")
     notes = run("pptx_read.py", str(edited), "--notes")
     assert notes["notes"][0] == "Fresh notes\nSecond line"
+
+
+def _placeholder_picture_deck(workdir, sample_png, name, *, insert):
+    """A slide on the "Picture with Caption" layout: its picture placeholder filled, or left empty."""
+    from pptx import Presentation
+    from pptx.enum.shapes import PP_PLACEHOLDER
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts.get_by_name("Picture with Caption"))
+    placeholder = next(ph for ph in slide.placeholders
+                       if ph.placeholder_format.type == PP_PLACEHOLDER.PICTURE)
+    shape_name = placeholder.name
+    if insert:
+        placeholder.insert_picture(sample_png)
+    path = workdir / name
+    prs.save(str(path))
+    names = [s.name for s in Presentation(str(path)).slides[0].shapes]
+    assert shape_name in names
+    return str(path), shape_name
+
+
+def test_placeholder_picture_is_listed_exported_and_swappable(workdir, sample_png):
+    """#178801: a picture inserted into a picture placeholder is an image the skill lists, exports and swaps."""
+    import base64
+    deck_path, shape_name = _placeholder_picture_deck(
+        workdir, sample_png, "placeholder_picture.pptx", insert=True)
+    outline = run("pptx_read.py", deck_path)
+    images = outline["slides"][0]["images"]
+    assert len(images) == 1 and images[0]["ext"] == "png" and images[0]["size_bytes"] > 0
+    exported = run("pptx_read.py", deck_path, "--images",
+                   str(workdir / "placeholder_export"))["exported"]
+    assert len(exported) == 1
+    with open(exported[0], "rb") as fh:
+        assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
+    blue = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
+        "YPj/HwADAgH/p5UronAAAAAASUVORK5CYII=")
+    blue_path = workdir / "placeholder_blue.png"
+    blue_path.write_bytes(blue)
+    swapped = workdir / "placeholder_swapped.pptx"
+    run("pptx_edit.py", deck_path, "--output", str(swapped),
+        "--swap-image", "0", shape_name, str(blue_path))
+    exported = run("pptx_read.py", str(swapped), "--images",
+                   str(workdir / "placeholder_swapped_export"))["exported"]
+    assert len(exported) == 1
+    with open(exported[0], "rb") as fh:
+        assert fh.read() == blue
+
+
+def test_empty_picture_placeholder_is_not_an_image(workdir, sample_png):
+    """A placeholder with no picture inserted holds no image: it stays out of the outline and the export."""
+    deck_path, placeholder_name = _placeholder_picture_deck(
+        workdir, sample_png, "placeholder_empty.pptx", insert=False)
+    outline = run("pptx_read.py", deck_path)
+    assert outline["slides"][0]["images"] == []
+    exported = run("pptx_read.py", deck_path, "--images",
+                   str(workdir / "placeholder_empty_export"))["exported"]
+    assert exported == []
+    proc = run_raw("pptx_edit.py", deck_path, "--output", str(workdir / "placeholder_empty_swap.pptx"),
+                   "--swap-image", "0", placeholder_name, sample_png)
+    assert proc.returncode != 0 and "no picture named" in proc.stderr

@@ -14,6 +14,7 @@ import sys
 
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.shapes.picture import Picture
 from pptx.util import Emu
 
 
@@ -52,7 +53,10 @@ def slide_record(index, slide):
             rec["tables"].append(
                 [[cell.text for cell in row.cells]
                  for row in shape.table.rows])
-        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+        if isinstance(shape, Picture):
+            # Also a picture inserted into a layout's picture placeholder: python-pptx reports it as
+            # PlaceholderPicture, shape_type PLACEHOLDER, and it still subclasses Picture. An empty
+            # picture placeholder is a bare Placeholder, so it never reaches this branch.
             try:
                 img = shape.image
                 rec["images"].append({"filename": img.filename,
@@ -74,7 +78,7 @@ def export_images(prs, out_dir):
     written = []
     for i, slide in enumerate(prs.slides):
         for j, shape in enumerate(iter_shapes(slide.shapes)):
-            if shape.shape_type != MSO_SHAPE_TYPE.PICTURE:
+            if not isinstance(shape, Picture):  # includes a picture in a picture placeholder
                 continue
             try:
                 img = shape.image

@@ -48,8 +48,8 @@ from lxml import etree
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.oxml.ns import qn
+from pptx.shapes.picture import Picture
 
 R_EMBED = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
@@ -211,8 +211,9 @@ def update_chart(prs, spec_path):
 def swap_image(prs, slide_idx, shape_name, new_path):
     slide = prs.slides[int(slide_idx)]
     for shape in slide.shapes:
-        if (shape.shape_type == MSO_SHAPE_TYPE.PICTURE
-                and shape.name == shape_name):
+        # Picture, or the PlaceholderPicture of a filled picture placeholder: its picture part is
+        # replaced the same way (its shape_type is PLACEHOLDER, so match on the class).
+        if isinstance(shape, Picture) and shape.name == shape_name:
             _image_part, rid = slide.part.get_or_add_image_part(new_path)
             blip = shape._element.blipFill.blip
             blip.set(R_EMBED + "embed", rid)
