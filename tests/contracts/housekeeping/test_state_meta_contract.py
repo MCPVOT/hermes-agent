@@ -183,3 +183,58 @@ def test_replace_writes_only_over_the_expected_value(backend, scope_a):
     assert store_a.state_meta.get("claim:one") == "b"
     with pytest.raises(ValueError):
         store_a.state_meta.replace("", "a", "b")
+
+
+# ── replace_many ────────────────────────────
+
+
+def test_replace_many_writes_every_key_together(backend, scope_a):
+    repo = backend.open(scope_a).state_meta
+    repo.set("goal:old", "parent-active")
+    repo.set("goal:other", "other")
+    # CONTRACT: matching expectations all write in one operation; expected None inserts an absent key.
+    assert repo.replace_many(
+        {"goal:old": "parent-active", "goal:other": "other", "goal:new": None},
+        {"goal:old": "parent-cleared", "goal:other": "other-2", "goal:new": "child-active"},
+    ) is True
+    assert repo.get_many(("goal:old", "goal:other", "goal:new")) == (
+        "parent-cleared", "other-2", "child-active")
+
+
+def test_replace_many_mismatch_writes_nothing(backend, scope_a):
+    repo = backend.open(scope_a).state_meta
+    repo.set("goal:old", "parent-active")
+    repo.set("goal:other", "other")
+    # CONTRACT: one stale expectation aborts the whole set — earlier keys keep their old values.
+    assert repo.replace_many(
+        {"goal:old": "parent-active", "goal:other": "stale", "goal:new": None},
+        {"goal:old": "parent-cleared", "goal:other": "other-2", "goal:new": "child-active"},
+    ) is False
+    assert repo.get_many(("goal:old", "goal:other", "goal:new")) == ("parent-active", "other", None)
+
+
+def test_replace_many_expected_none_requires_the_key_to_be_absent(backend, scope_a):
+    repo = backend.open(scope_a).state_meta
+    repo.set("goal:grown", "keep")
+    # CONTRACT: expected None against an existing key refuses and writes nothing.
+    assert repo.replace_many({"goal:grown": None, "goal:fresh": None},
+                             {"goal:grown": "clobber", "goal:fresh": "new"}) is False
+    assert repo.get_many(("goal:grown", "goal:fresh")) == ("keep", None)
+    # CONTRACT: both absent → both inserted.
+    assert repo.replace_many({"goal:fresh": None, "goal:fresh2": None},
+                             {"goal:fresh": "new", "goal:fresh2": "new2"}) is True
+    assert repo.get_many(("goal:fresh", "goal:fresh2")) == ("new", "new2")
+
+
+@pytest.mark.parametrize("expected,values", [
+    ({}, {}),
+    ({"": None}, {"": "v"}),
+    ({"goal:a": None}, {}),
+    ({"goal:a": None}, {"goal:a": "v", "goal:b": "v"}),
+], ids=["empty-input", "empty-key", "missing-value", "extra-value"])
+def test_replace_many_rejects_bad_key_shapes(backend, scope_a, expected, values):
+    repo = backend.open(scope_a).state_meta
+    # CONTRACT: empty input, empty keys and mismatched key sets are caller errors (ValueError), never stored rows.
+    with pytest.raises(ValueError):
+        repo.replace_many(expected, values)
+    assert repo.get("goal:a") is None and repo.get("goal:b") is None

@@ -244,6 +244,93 @@ class TestMigrateGoalToSession:
         save_goal("c3", GoalState(goal="child already has one"))
         assert migrate_goal_to_session("p3", "c3") is False
         assert load_goal("c3").goal == "child already has one"
+        # The refused migration leaves the parent untouched.
+        assert load_goal("p3").status == "active"
+
+    def test_absent_parent_returns_false_and_writes_nothing(self, hermes_home):
+        from hermes_cli.goals import load_goal, migrate_goal_to_session
+        assert migrate_goal_to_session("no-parent-row", "no-child-row") is False
+        assert load_goal("no-parent-row") is None and load_goal("no-child-row") is None
+
+    def test_never_reports_true_while_two_goal_rows_stay_active(self, hermes_home, monkeypatch):
+        """#178747 repro: a skipped parent-archive write still returned True with TWO active goals."""
+        from hermes_cli.goals import manager as goals
+        goals.save_goal("p-active", goals.GoalState(goal="ship it"))
+        monkeypatch.setattr(goals, "clear_goal", lambda *_a, **_k: None)
+
+        assert goals.migrate_goal_to_session("p-active", "c-active", reason="compression") is True
+
+        parent, child = goals.load_goal("p-active"), goals.load_goal("c-active")
+        assert child is not None and child.status == "active"
+        assert parent is not None and parent.status == "cleared"
+
+    def test_a_refused_child_write_rolls_back_the_whole_migration(self, hermes_home, monkeypatch):
+        """Criterion 3: forcing the child write to fail leaves the parent active and the child absent."""
+        from types import SimpleNamespace
+
+        from hermes_cli.goals import manager as goals
+
+        class _RefusesTheChildKey:
+            """The real state_meta repository; any write that touches the child key fails."""
+            def __init__(self, inner, key):
+                self._inner, self._key = inner, key
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def set(self, key, value, **kwargs):
+                if key == self._key:
+                    raise RuntimeError("store refused the child write")
+                return self._inner.set(key, value, **kwargs)
+
+            def replace_many(self, expected_by_key, value_by_key):
+                if self._key in value_by_key or self._key in expected_by_key:
+                    raise RuntimeError("store refused the child write")
+                return self._inner.replace_many(expected_by_key, value_by_key)
+
+        goals.save_goal("p-roll", goals.GoalState(goal="keep me"))
+        real_db = goals._get_session_db()
+        refusing = SimpleNamespace(state_meta=_RefusesTheChildKey(real_db.state_meta, goals._meta_key("c-roll")))
+        monkeypatch.setattr(goals, "_get_session_db", lambda: refusing)
+
+        assert goals.migrate_goal_to_session("p-roll", "c-roll") is False
+
+        monkeypatch.setattr(goals, "_get_session_db", lambda: real_db)
+        parent = goals.load_goal("p-roll")
+        assert parent is not None and parent.status == "active"
+        assert goals.load_goal("c-roll") is None
+
+    def test_concurrent_migrations_of_one_parent_leave_exactly_one_active_goal(self, hermes_home, monkeypatch):
+        """Criterion 4: two threads migrating the same parent leave exactly one active goal."""
+        import threading
+
+        from hermes_cli.goals import manager as goals
+
+        goals.save_goal("race-parent", goals.GoalState(goal="race"))
+        barrier = threading.Barrier(2, timeout=30)
+        real_load = goals.load_goal
+
+        def gated_load(sid):
+            state = real_load(sid)
+            # On the base code both migrators read the parent as active before either writes.
+            if sid == "race-parent":
+                barrier.wait()
+            return state
+
+        monkeypatch.setattr(goals, "load_goal", gated_load)
+        results = {}
+        threads = [threading.Thread(target=lambda c=c: results.__setitem__(
+            c, goals.migrate_goal_to_session("race-parent", c))) for c in ("race-child-a", "race-child-b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+
+        monkeypatch.setattr(goals, "load_goal", real_load)
+        assert sorted(results.values()) == [False, True]
+        active = [sid for sid in ("race-parent", "race-child-a", "race-child-b")
+                  if (state := real_load(sid)) is not None and state.status == "active"]
+        assert len(active) == 1
 
 
 class TestSessionDbCacheAfterProfileDelete:

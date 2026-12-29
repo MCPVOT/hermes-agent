@@ -186,6 +186,9 @@ class _CountingMeta:
     def replace(self, key, expected, value):
         return self.inner.replace(key, expected, value)
 
+    def replace_many(self, expected_by_key, value_by_key):
+        return self.inner.replace_many(expected_by_key, value_by_key)
+
     def set_at_admission_boundary(self, key, encode, *, expected=None):
         return self.inner.set_at_admission_boundary(key, encode, expected=expected)
 
@@ -283,6 +286,9 @@ def test_a_repository_that_does_not_answer_stored_text_is_no_store(caplog):
         def replace(self, key, expected, value):
             writes.append(key)
             return True
+
+        def replace_many(self, expected_by_key, value_by_key):
+            raise AssertionError("unexpected multi-key write")
 
         def set_at_admission_boundary(self, key, encode, *, expected=None):
             raise AssertionError("unexpected boundary write")

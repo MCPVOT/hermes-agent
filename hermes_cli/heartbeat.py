@@ -269,20 +269,43 @@ class HeartbeatManager:
 
 
 def migrate_heartbeat_to_session(old_session_id: str, new_session_id: str) -> bool:
-    """Carry a heartbeat across a compression session rotation (copy to child, archive parent, never raise).
-
-    Same shape as ``goals.migrate_goal_to_session``.
+    """Carry a heartbeat across a compression session rotation (child written, parent archived
+    ``cleared``) in ONE compare-and-set transaction (``state_meta.replace_many``), never raising.
+    A refused or failed write leaves the parent active and the child absent, never two active
+    heartbeats. Same shape as ``goals.migrate_goal_to_session`` (#178747).
     """
     if not old_session_id or not new_session_id or old_session_id == new_session_id:
         return False
     try:
-        state = load_heartbeat(old_session_id)
-        if state is None or load_heartbeat(new_session_id) is not None:
+        db = _get_session_db()
+        if db is None:
             return False
-        save_heartbeat(new_session_id, state)
-        state.status = "cleared"
-        save_heartbeat(old_session_id, state)
-        return True
+        old_key, new_key = _META_PREFIX + old_session_id, _META_PREFIX + new_session_id
+        raw_old, raw_new = db.state_meta.get_many((old_key, new_key))
+        if not raw_old:
+            return False
+        if raw_new is not None:
+            # A live child heartbeat blocks the move; a cleared (or corrupt) child row was
+            # overwritten by the copy, so its exact raw value is the child's expected CAS token.
+            try:
+                child_state = HeartbeatState.from_json(raw_new)
+            except Exception:
+                child_state = None
+            if child_state is not None and child_state.status != "cleared":
+                return False
+        try:
+            state = HeartbeatState.from_json(raw_old)
+        except Exception as exc:
+            logger.warning("HeartbeatManager: could not parse stored heartbeat for %s: %s", old_session_id, exc)
+            return False
+        if state.status == "cleared":
+            return False
+        archived = HeartbeatState.from_json(raw_old)
+        archived.status = "cleared"
+        return bool(db.state_meta.replace_many(
+            {old_key: raw_old, new_key: raw_new},
+            {old_key: archived.to_json(), new_key: state.to_json()},
+        ))
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("HeartbeatManager: migration failed: %s", exc)
         return False

@@ -811,24 +811,36 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
 
     Context compression rotates ``session_id`` to a fresh child session, but ``load_goal`` does a flat
     ``goal:<session_id>`` lookup with no parent-lineage walk — so an active goal silently dies at the
-    compaction boundary (#33618). Copy the goal onto the new session and archive the old row as ``cleared``
-    so exactly one active goal row exists per logical conversation (avoids the "two active goals" hazard of
-    a pure copy).
+    compaction boundary (#33618). Move the goal onto the new session and archive the old row as ``cleared``
+    in ONE compare-and-set transaction (``state_meta.replace_many``): a refused or failed write leaves the
+    parent active and the child absent, never two active goals (#178747).
     """
     if not old_session_id or not new_session_id or old_session_id == new_session_id:
         return False
     try:
-        state = load_goal(old_session_id)
-        if state is None or state.status == "cleared":
+        db = _get_session_db()
+        if db is None:
             return False
-        # Don't clobber a goal already set on the child (e.g. a resumed lineage).
-        if load_goal(new_session_id) is not None:
+        old_key, new_key = _meta_key(old_session_id), _meta_key(new_session_id)
+        raw_old, raw_new = db.state_meta.get_many((old_key, new_key))
+        if not raw_old or raw_new is not None:  # absent/empty parent, or a goal already on the child
             return False
-        save_goal(new_session_id, state)
-        # Archive the parent's row so it isn't double-counted as active.
-        clear_goal(old_session_id)
-        logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
-        return True
+        try:
+            state = GoalState.from_json(raw_old)
+        except Exception as exc:
+            logger.warning("GoalManager: could not parse stored goal for %s: %s", old_session_id, exc)
+            return False
+        if state.status == "cleared":
+            return False
+        archived = GoalState.from_json(raw_old)
+        archived.status = "cleared"
+        migrated = db.state_meta.replace_many(
+            {old_key: raw_old, new_key: None},
+            {old_key: archived.to_json(), new_key: state.to_json()},
+        )
+        if migrated:
+            logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
+        return migrated
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("GoalManager: goal migration failed: %s", exc)
         return False

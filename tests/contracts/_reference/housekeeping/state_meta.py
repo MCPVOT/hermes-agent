@@ -68,6 +68,22 @@ class InMemoryStateMetaRepository:
         table[key] = value
         return True
 
+    def replace_many(self, expected_by_key: dict[str, str | None], value_by_key: dict[str, str]) -> bool:
+        from .._authority import authority_state
+
+        if not value_by_key or set(expected_by_key) != set(value_by_key):
+            raise ValueError("state_meta replace_many requires the same non-empty key set in both arguments")
+        for key in value_by_key:
+            require_key(key)
+        scope = self._backend.scope
+        table = state_meta_table(self._backend, scope)
+        with authority_state(self._backend, scope).guarded():
+            # All comparisons before any write: a mismatch leaves the table untouched.
+            if any(table.get(key) != expected for key, expected in expected_by_key.items()):
+                return False
+            table.update(value_by_key)
+            return True
+
     def set_at_admission_boundary(self, key: str, encode: Callable[[int], str], *, expected: str | None = None) -> bool:
         from .._authority import authority_state
 

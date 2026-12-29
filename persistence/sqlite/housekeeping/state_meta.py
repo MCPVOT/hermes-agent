@@ -12,6 +12,10 @@ from .._backend import SQLiteStore, register_repository, translated
 __all__ = ["SQLiteStateMetaRepository"]
 
 
+class _ReplaceManyMismatch(Exception):
+    """A write step that stopped matching mid-transaction: roll back, report False."""
+
+
 class SQLiteStateMetaRepository:
     """Core-owned bookkeeping keys of the bound profile's ``state.db``."""
 
@@ -43,6 +47,39 @@ class SQLiteStateMetaRepository:
             raise ValueError("state_meta key must be non-empty")
         with translated():
             return self._store.holder().replace_meta(key, expected, value)
+
+    def replace_many(self, expected_by_key: dict[str, str | None], value_by_key: dict[str, str]) -> bool:
+        if not value_by_key or set(expected_by_key) != set(value_by_key):
+            raise ValueError("state_meta replace_many requires the same non-empty key set in both arguments")
+        if any(not key for key in value_by_key):
+            raise ValueError("state_meta key must be non-empty")
+        with translated():
+            holder = self._store.holder()
+
+            def write(conn):
+                # Every comparison runs inside the write lock before a row is touched: returning
+                # False then commits an unchanged transaction, never a partial one.
+                for key, expected in expected_by_key.items():
+                    row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+                    if (None if row is None else row[0]) != expected:
+                        return False
+                for key, expected in expected_by_key.items():
+                    value = value_by_key[key]
+                    if expected is None:
+                        written = conn.execute(
+                            "INSERT INTO state_meta (key, value) VALUES (?, ?)", (key, value)).rowcount
+                    else:
+                        written = conn.execute(
+                            "UPDATE state_meta SET value = ? WHERE key = ? AND value = ?",
+                            (value, key, expected)).rowcount
+                    if written != 1:  # impossible after the pre-check under BEGIN IMMEDIATE: roll back
+                        raise _ReplaceManyMismatch
+                return True
+
+            try:
+                return holder._execute_write(write)
+            except _ReplaceManyMismatch:
+                return False
 
     def set_at_admission_boundary(self, key: str, encode: Callable[[int], str], *, expected: str | None = None) -> bool:
         if not key:

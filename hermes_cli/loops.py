@@ -313,22 +313,35 @@ def migrate_loop_to_session(old_session_id: str, new_session_id: str, *, reason:
     Context compression rotates ``session_id`` to a fresh child; without this the loop silently
     dies at the compaction boundary.
 
-    Copies the loop onto the new session and archives the old row as ``cleared`` so exactly one active loop
-    row exists per logical conversation. See #33618.
+    Moves the loop onto the new session and archives the old row as ``cleared`` in ONE
+    compare-and-set transaction (``state_meta.replace_many``), so a refused or failed write leaves
+    the parent active and the child absent, never two active loops. See #33618, #178747.
     """
     if not old_session_id or not new_session_id or old_session_id == new_session_id:
         return False
     try:
-        state = load_loop(old_session_id)
-        if state is None or state.status == "cleared" or load_loop(new_session_id) is not None:
+        db = _get_session_db()
+        if db is None:
             return False
-        save_loop(new_session_id, state)
-        clear_loop(old_session_id)
-        logger.debug(
-            "LoopManager: migrated loop %s -> %s (%s)",
-            old_session_id, new_session_id, reason or "rotation",
-        )
-        return True
+        old_key, new_key = _meta_key(old_session_id), _meta_key(new_session_id)
+        raw_old, raw_new = _db_op("get_many", lambda: db.state_meta.get_many((old_key, new_key)), (None, None))
+        if not raw_old or raw_new is not None:
+            return False
+        state = _parse_state(raw_old, old_session_id)
+        if state is None or state.status == "cleared":
+            return False
+        archived = _parse_state(raw_old, old_session_id)
+        archived.status = "cleared"
+        migrated = bool(_db_op(
+            "replace_many",
+            lambda: db.state_meta.replace_many({old_key: raw_old, new_key: None},
+                                               {old_key: archived.to_json(), new_key: state.to_json()}),
+            False))
+        if migrated:
+            logger.debug(
+                "LoopManager: migrated loop %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation",
+            )
+        return migrated
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("LoopManager: loop migration failed: %s", exc)
         return False
