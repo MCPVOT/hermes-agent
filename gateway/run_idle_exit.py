@@ -89,10 +89,14 @@ def _messaging_busy(runner) -> str | None:
 
 
 def _served_homes(runner) -> list[Path]:
-    from gateway.run import _cron_tick_profile_homes
+    from gateway.run import _cron_profile_gate, _cron_tick_profile_homes
     from gateway.session_authorities import all_authorities
     homes = {Path(a.profile_id) for a in all_authorities(runner)}
-    homes.update(Path(h) for _name, h in _cron_tick_profile_homes(runner.config))
+    # Only the cron homes THIS process would tick: a standalone profile gateway's ticker set still
+    # lists the default home (owned by the main gateway), whose scheduled jobs are not its work.
+    for name, home in _cron_tick_profile_homes(runner.config):
+        if _cron_profile_gate(name, Path(home)):
+            homes.add(Path(home))
     return sorted(homes)
 
 

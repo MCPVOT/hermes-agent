@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -140,6 +141,37 @@ def test_a_profile_still_starting_keeps_an_otherwise_idle_gateway_up(tmp_path, m
         registry.add(starting, None, name="starting")
         registry.replace(starting, _authority(starting))
         assert run_idle_exit.busy_reason(runner, window=0.2) is None
+    finally:
+        db.close()
+
+
+def test_a_cron_home_another_gateway_owns_does_not_hold_a_standalone_profile_gateway(tmp_path, monkeypatch):
+    """Regression for #178641: the ticker's home set still lists the default home for a standalone
+    profile gateway, but the main gateway owns it. Its scheduled jobs (and store gates) are that
+    gateway's work, so they must not keep this auto-started gateway alive; its own home's do."""
+    import os
+
+    from cron.jobs import create_job, use_cron_store
+    from gateway.status import GatewayLiveness
+
+    runner, home, db, _stops = _runner(tmp_path, monkeypatch)
+    default_home = tmp_path / "default"
+    default_home.mkdir()
+    monkeypatch.setattr("gateway.run._cron_tick_profile_homes",
+                        lambda config: [("default", default_home), ("probe", home)])
+    from gateway import status as gateway_status
+    monkeypatch.setattr(gateway_status, "resolve_gateway_liveness",
+                        lambda *, profile_dir=None, **_kw: GatewayLiveness(
+                            running=True, pid=os.getpid() if Path(profile_dir) == home else os.getpid() + 1,
+                            source="pid"))
+    try:
+        with use_cron_store(default_home):
+            create_job("ping", "every 1h", name="foreign")
+        assert run_idle_exit._served_homes(runner) == [home]
+        assert run_idle_exit.busy_reason(runner, window=0.2) is None
+        with use_cron_store(home):
+            create_job("ping", "every 1h", name="own")
+        assert f"cron jobs scheduled in {home}" in run_idle_exit.busy_reason(runner, window=0.2)
     finally:
         db.close()
 
