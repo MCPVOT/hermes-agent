@@ -160,6 +160,22 @@ def restore_configs_locked(rollback: list[tuple[Path, bytes | None, str | None]]
             _atomic_bytes(config, previous)
 
 
+def _publication_row(data: bytes, journal: Path) -> dict:
+    """Decode one publication journal for every reader of it: one rule, one controlled error type.
+
+    A corrupt or non-JSON-object journal raises the RuntimeError callers already expect from
+    recover_publication (``cannot recover dependency publication: <journal>: ...``) instead of
+    leaking json.JSONDecodeError / AttributeError / TypeError from finish_publication (#179365).
+    """
+    try:
+        row = json.loads(data)
+        if not isinstance(row, dict):
+            raise ValueError(f"{journal} is not a JSON object")
+        return row
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise RuntimeError(f"cannot recover dependency publication: {journal}: {exc}") from exc
+
+
 def recover_publication(project: Path) -> None:
     """Recover while holding runtime_lock, before activation or another write."""
     journal = install_state_dir(project) / "publication.json"
@@ -167,7 +183,7 @@ def recover_publication(project: Path) -> None:
     if data is None:
         return
     try:
-        row = json.loads(data)
+        row = _publication_row(data, journal)
         if row.get("kind") == "plugin":
             _recover_plugin_publication(project, row, journal)
             return
@@ -190,7 +206,7 @@ def recover_publication(project: Path) -> None:
 def finish_publication(project: Path) -> None:
     """Persist a commit even when code/config changed without a new generation."""
     journal = install_state_dir(project) / "publication.json"
-    row = json.loads(journal.read_bytes())
+    row = _publication_row(journal.read_bytes(), journal)
     row["committed"] = True
     _atomic_bytes(journal, json.dumps(row).encode())
     recover_publication(project)
