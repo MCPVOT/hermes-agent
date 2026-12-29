@@ -15,6 +15,8 @@ from persistence.workers.vocabulary import (
     RECEIPT_ANNOTATION_PAGE_BYTES, RECEIPT_PAYLOAD_MAX_BYTES, RECEIPT_RESULT_MAX_BYTES, WORKER_MESSAGE_FIELDS,
     row_annotations)
 
+from ._runtime_workers import stored_json
+
 # A long receipt's per-row annotations are served in pages (``receipt.annotations``) instead of inline
 # over the worker wire. The receipt itself always stores the whole result, so an exact replay by
 # sequence answers exactly what it answered first, before or after any other receipt or the finish.
@@ -71,10 +73,15 @@ def annotation_page(conn, execution_id, payload, *, cache=True):
     sequence, page = payload['sequence'], payload['page']
     row = conn.execute('SELECT value FROM state_meta WHERE key=?', (_page_key(execution_id, sequence, page),)).fetchone()
     if row is not None:
-        return {'annotations': json.loads(row[0])}
+        try:
+            cached = json.loads(row[0])
+        except (TypeError, ValueError):
+            cached = None  # a damaged page cache is only a miss: the stored receipt rebuilds it below
+        if isinstance(cached, list):
+            return {'annotations': cached}
     stored = conn.execute('SELECT result_json FROM worker_receipts WHERE execution_id=? AND sequence=?',
                           (execution_id, sequence)).fetchone()
-    result = json.loads(stored[0]) if stored is not None and stored[0] else None
+    result = stored_json(stored[0], field='worker_receipts.result_json', kind=dict) if stored is not None and stored[0] else None
     annotations = result.get('annotations') if isinstance(result, dict) else None
     if not isinstance(annotations, list):
         raise AuthorityRefusal('not_found', field='page')
@@ -281,7 +288,7 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
                 raise AuthorityRefusal('stale_generation')  # a terminal execution's read copy
             if operation == 'receipt.annotations':
                 return annotation_page(conn, execution_id, json.loads(encoded), cache=False)  # served again, not stored twice
-            return json.loads(old['result_json'])
+            return stored_json(old['result_json'], field='worker_receipts.result_json', kind=dict)
         if row['status'] not in ('registered', 'running'):
             raise AuthorityRefusal('stale_generation')
         if sequence != row['last_sequence'] + 1:

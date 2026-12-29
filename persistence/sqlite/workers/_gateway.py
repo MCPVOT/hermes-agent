@@ -28,7 +28,7 @@ from ..authority.coordination import _claim_pending_delivery, reserve_report_slo
 from ..conversation._store.turn_clock import sync_turn_clock
 from ._receipt import apply_worker_receipt
 from ._runtime_workers import (
-    compact_terminal_receipts, declare_detached_worker, descendant_range, hold_unverified_loss,
+    compact_terminal_receipts, declare_detached_worker, descendant_range, hold_unverified_loss, stored_json,
 )
 
 
@@ -287,7 +287,7 @@ def _child(holder, conn, session_id, payload, *, execution_id):
         raise AuthorityRefusal('invalid_params')
     if row['state'] != 'running':
         return {'value': None}
-    previous = json.loads(row['result_json'] or '{}')
+    previous = stored_json(row['result_json'] or '{}', field='async_delegations.result_json', kind=dict)
     results = [item for item in previous.get('results', []) if item.get('task_index') != entry['task_index']]
     results.append(entry)
     conn.execute('UPDATE async_delegations SET result_json=?,updated_at=? WHERE delegation_id=?',
@@ -301,7 +301,7 @@ def _read(holder, conn, session_id, payload, *, execution_id):
     row = _owned(conn, session_id, execution_id, payload['delegation_id'])
     return {'value': {key: row[key] for key in ('delegation_id', 'origin_session', 'state', 'dispatched_at',
         'completed_at', 'delivery_state', 'delivery_attempts', 'origin_session_id')} |
-        {'result': json.loads(row['result_json']) if row['result_json'] else None}}
+        {'result': stored_json(row['result_json'], field='async_delegations.result_json') if row['result_json'] else None}}
 
 
 # ``delegation.claim``: claim a finished delegation's pending delivery; each claim spends one attempt, and with
@@ -384,5 +384,5 @@ def pending_delegation_event(holder, *, session_id, execution_id, delegation_id)
     with holder._read_ctx() as conn:
         row = _owned(conn, session_id, execution_id, delegation_id)
         pending = row['delivery_state'] == 'pending' and row['event_json'] is not None
-        event = json.loads(row['event_json']) if pending else None
+        event = stored_json(row['event_json'], field='async_delegations.event_json') if pending else None
     return event

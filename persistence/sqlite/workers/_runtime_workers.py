@@ -32,6 +32,22 @@ _DETACHED_HOLD_KEYS = _DETACHED_RECORD_KEYS | frozenset({
 _STOP_KEY = 'stop_generation'
 
 
+def stored_json(raw, *, field, kind=None):
+    """One persisted JSON column as the value it holds, else a refusal naming *field*.
+
+    A row that no longer decodes (or that holds the wrong JSON shape) is unreadable stored state,
+    not a malformed request: the worker paths report it as ``storage_unavailable`` so no raw
+    ``json.JSONDecodeError``/``AttributeError`` escapes the RPC. The row is left untouched.
+    """
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field=field, detail='stored JSON is unreadable') from exc
+    if kind is not None and not isinstance(value, kind):
+        raise AuthorityRefusal('storage_unavailable', field=field, detail='stored JSON has the wrong shape')
+    return value
+
+
 def declare_detached_worker(conn, scope, admission_id, socket_path):
     """Write only the reservation identity and its listener, never the worker secret."""
     record = {key: scope[key] for key in ('pid', 'birth', 'execution_id', 'generation', 'session_id')}
@@ -383,8 +399,14 @@ def runtime_lineage(conn, session_id):
     row = conn.execute('SELECT chat_id FROM sessions WHERE id=?', (session_id,)).fetchone()
     if row and row['chat_id']:
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + row['chat_id'],)).fetchone()
-        if saved is not None and session_id in json.loads(saved[0]).get('lineage', [row['chat_id']]):
-            targets.update({row['chat_id'], local_physical_target(conn, row['chat_id'])})
+        if saved is not None:
+            policy = stored_json(saved[0], field='gateway.local_policy.v1', kind=dict)
+            lineage = policy.get('lineage', [row['chat_id']])
+            if not isinstance(lineage, list):
+                raise AuthorityRefusal('storage_unavailable', field='gateway.local_policy.v1',
+                                       detail='stored lineage is not a list')
+            if session_id in lineage:
+                targets.update({row['chat_id'], local_physical_target(conn, row['chat_id'])})
     frontier = list(targets)
     for _ in range(_CHAIN_CAP):
         frontier = [sid for sid in _expand_compression_lineage_ids(conn, frontier) if sid not in targets]
@@ -492,4 +514,7 @@ def _compact(conn, execution_id):
 
 
 def retired_receipt(result_json):
-    return json.loads(result_json) == RETIRED_RECEIPT
+    try:
+        return json.loads(result_json) == RETIRED_RECEIPT
+    except (TypeError, ValueError):
+        return False  # undecodable is not the retirement marker: the replay refuses it as unreadable
