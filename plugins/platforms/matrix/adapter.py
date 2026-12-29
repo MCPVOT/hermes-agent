@@ -81,7 +81,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import (
     MD_LINK_LABEL, ThreadParticipationTracker, authorization_ready, hash_for_log, unescape_md_link_label)
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
-from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
+from plugins.platforms.matrix.adapter_html import _edit_outside_code, _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
 from plugins.platforms.matrix.reactions.redaction import schedule_reaction_redaction
@@ -1648,8 +1648,11 @@ class MatrixAdapter(BasePlatformAdapter):
             self._choice_picker_prompts_by_event, "choice picker")
 
     def format_message(self, content: str) -> str:
-        """Markdown passes through; strip image markdown (media is uploaded separately)."""
-        return re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", r"\2", content)
+        """Markdown passes through; strip image markdown (media is uploaded separately).
+
+        Only in prose: an ``![alt](target)`` inside a code block is text the user reads (an approval
+        card's command must show what will run)."""
+        return _edit_outside_code(lambda prose: re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", r"\2", prose), content)
 
     async def _upload_and_send(
         self, room_id: str, data: bytes, filename: str, content_type: str, msgtype: str,

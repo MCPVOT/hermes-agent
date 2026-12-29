@@ -157,8 +157,65 @@ class _MatrixHtmlSanitizer(HTMLParser):
         return "".join(self._parts)
 
 
+# Python-Markdown's ``fenced_code`` preprocessor rule (``FencedBlockPreprocessor.FENCED_BLOCK_RE``):
+# the fence opens at column 0, carries an optional ``{attrs}`` / ``.lang`` / ``hl_lines`` info line,
+# and closes with the identical fence string; an unclosed fence is not a block. Kept the same rule so
+# the sanitizer calls the same text code that the Markdown converter does.
+_FENCED_CODE_RE = re.compile(
+    r"""(?P<fence>^(?:~{3,}|`{3,}))[ ]*
+        ((?:\{(?P<attrs>[^\n]*)\})|(?:\.?(?P<lang>[\w#.+-]*)[ ]*)?
+        (?:hl_lines=(?P<quot>"|')(?P<hl_lines>.*?)(?P=quot)[ ]*)?)
+        \n(?P<code>.*?)(?<=\n)(?P=fence)[ ]*$""",
+    re.MULTILINE | re.DOTALL | re.VERBOSE)
+# Python-Markdown's inline backtick pattern (``inlinepatterns.BACKTICK_RE``): a run of n backticks
+# closes at the next run of exactly n, across newlines; a backslash-escaped backtick opens nothing.
+_INLINE_CODE_RE = re.compile(r"(?<!\\)(`+)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+
+
+def _inline_code_segments(text: str) -> list[tuple[bool, str]]:
+    """``[(is_code, chunk), ...]`` covering ``text`` (no fenced block in it)."""
+    segments: list[tuple[bool, str]] = []
+    end = 0
+    for match in _INLINE_CODE_RE.finditer(text):
+        if match.start() > end:
+            segments.append((False, text[end:match.start()]))
+        segments.append((True, match.group()))
+        end = match.end()
+    if end < len(text):
+        segments.append((False, text[end:]))
+    return segments
+
+
+def _code_segments(text: str) -> list[tuple[bool, str]]:
+    """``[(is_code, chunk), ...]`` covering ``text``: fenced blocks and inline code spans are code."""
+    segments: list[tuple[bool, str]] = []
+    end = 0
+    for match in _FENCED_CODE_RE.finditer(text):
+        if match.start() > end:
+            segments += _inline_code_segments(text[end:match.start()])
+        segments.append((True, match.group()))
+        end = match.end()
+    if end < len(text):
+        segments += _inline_code_segments(text[end:])
+    return segments
+
+
+def _edit_outside_code(edit, text: str) -> str:
+    """Apply ``edit`` to the prose in ``text``; code (fenced blocks, inline spans) is left verbatim."""
+    return "".join(chunk if is_code else edit(chunk) for is_code, chunk in _code_segments(text))
+
+
 def _pre_sanitize_matrix_markdown(text: str) -> str:
-    """Remove unsafe raw HTML before Markdown conversion can escape it."""
+    """Remove unsafe raw HTML from the prose before Markdown conversion can escape it.
+
+    Code is skipped: the Markdown conversion escapes it itself (and the regex fallback escapes the
+    prose it does not protect), so stripping inside it only deleted text the user was approving —
+    a fenced ``rm -rf build online="$(...)"`` lost the substitution the command then ran.
+    """
+    return _edit_outside_code(_strip_unsafe_html, text or "")
+
+
+def _strip_unsafe_html(text: str) -> str:
     result = re.sub(r"(?is)<\s*(script|style)\b[^>]*>.*?<\s*/\s*\1\s*>", "", text or "")
     result = re.sub(r"""(?is)\s+on[a-z0-9_-]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""", "", result)
     return re.sub(
