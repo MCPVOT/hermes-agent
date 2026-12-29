@@ -71,16 +71,18 @@ def _resolve_emphasis(text: str, stash, escape) -> str:
     """Resolve **bold** and *italic* delimiter runs together so nested/combined emphasis keeps its
     inner markers (***x*** → _*x*_, **a *i* b** → *a _i_ b*) instead of the bold pass swallowing
     them. Bold may span a single newline within a paragraph; italic stays single-line; unmatched
-    markers survive as literal text."""
+    markers survive as literal text. A single ``_`` run pairs on word boundaries as MarkdownV2
+    italic (``_x_``), so ``snake_case``, ``2_000`` and ``__dunder__`` stay literal text."""
     return _render_emphasis(_pair_emphasis(text), stash, escape)
 
 
 def _pair_emphasis(text: str) -> list:
-    """The tokens of *text*, each ``*`` delimiter run carrying its pairings and unpaired remainder."""
-    tokens = []  # ("t", s) literal | ["d", start, end, can_open, can_close, remaining, opens, closes]
+    """The tokens of *text*, each ``*`` or ``_`` delimiter run carrying its pairings and unpaired
+    remainder (a ``_`` run of two or more is literal text: MarkdownV2 has no ``__bold__``)."""
+    tokens = []  # ("t", s) literal | ["d", start, end, can_open, can_close, remaining, opens, closes, mark]
     pos = 0
-    for m in re.finditer(r"\*+", text):
-        tok = _star_token(text, m.start(), m.end())
+    for m in re.finditer(r"\*+|_+", text):
+        tok = _star_token(text, m.start(), m.end()) if text[m.start()] == "*" else _underscore_token(text, m.start(), m.end())
         if tok is None:
             continue
         if tok[1] > pos:
@@ -91,8 +93,9 @@ def _pair_emphasis(text: str) -> list:
         tokens.append(("t", text[pos:]))
     pairing = _StarPairing(tokens, text)
     for idx, tok in enumerate(tokens):
-        if tok[0] == "d":
+        if tok[0] == "d" and tok[8] == "*":
             pairing.feed(idx)
+    _pair_underscore(tokens, pairing.edges)
     return tokens
 
 
@@ -108,7 +111,63 @@ def _star_token(text: str, start: int, end: int):
     before = text[start - 1] if start > 0 else ""
     after = text[end] if end < len(text) else ""
     return ["d", start, end, bool(after) and not after.isspace(), bool(before) and not before.isspace(),
-            end - start, [], []]
+            end - start, [], [], "*"]
+
+
+# ASCII punctuation, as CommonMark's underscore flanking rule reads it.
+_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def _underscore_token(text: str, start: int, end: int):
+    """The italic delimiter token for the ``_`` run text[start:end], or ``None`` for literal text.
+
+    Only a single unescaped ``_`` can pair (MarkdownV2 bold is ``*``, so ``__x__`` stays literal).
+    It may open on a word boundary (start, whitespace or punctuation before it, not whitespace
+    after) and close on the mirror (not whitespace before it, end/whitespace/punctuation after), so
+    ``snake_case_name``, ``2_000`` and ``_leading_ident`` keep their underscores.
+    """
+    if end - start != 1 or _escaped(text, start):
+        return None
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    can_open = bool(after) and not after.isspace() and (not before or before.isspace() or before in _ASCII_PUNCT)
+    can_close = bool(before) and not before.isspace() and (not after or after.isspace() or after in _ASCII_PUNCT)
+    return ["d", start, end, can_open, can_close, 1, [], [], "_"]
+
+
+def _pair_underscore(tokens: list, edges: "_SpanEdges") -> None:
+    """Pair single ``_`` runs as italic: the nearest opener on the same line wins, and a pair never
+    crosses a ``*`` span (emitted entities would interleave; Telegram rejects that). A candidate
+    crosses when the innermost open ``*`` span differs at its two ends. Unpaired runs stay literal."""
+    openers: list = []  # (token index, innermost open ``*`` span's opener token index at that point)
+    stars: list = []  # open ``*`` spans, innermost last
+    for idx, tok in enumerate(tokens):
+        if tok[0] != "d":
+            continue
+        if tok[8] == "*":
+            for _kind, partner in tok[7]:
+                if stars and stars[-1] == partner:
+                    stars.pop()
+            if tok[6]:
+                stars.append(idx)
+            continue
+        enclosing = stars[-1] if stars else None
+        if tok[4]:  # can close
+            for slot in range(len(openers) - 1, -1, -1):
+                opened, at_opener = openers[slot]
+                if edges.has_newline(tokens[opened][2], tok[1]):
+                    del openers[slot:]  # italic never crosses a line: no older opener can pair either
+                    break
+                if at_opener != enclosing:
+                    continue
+                del openers[slot:]
+                tokens[opened][5] = 0
+                tok[5] = 0
+                tokens[opened][6].append(("italic", idx))
+                tok[7].append(("italic", opened))
+                break
+        if tok[5] > 0 and tok[3]:
+            openers.append((idx, enclosing))
 
 
 class _StarPairing:
@@ -287,7 +346,7 @@ def _render_emphasis(tokens: list, stash, escape) -> str:
         if group is not None and not any(depth.values()):
             parts.append(stash("".join(group)))
             group = None
-        emit_literal("*" * tok[5])
+        emit_literal(tok[8] * tok[5])
         for kind in opens:
             if group is None:
                 group = []

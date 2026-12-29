@@ -349,3 +349,65 @@ def test_many_bare_urls_format_in_linear_time(unit):
 
     small, large = best(2_000), best(20_000)
     assert large < 40 * small + 0.5
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        # A single underscore pair on word boundaries is MarkdownV2 italic, beside a star italic (#178710).
+        ("_underscore italic_ and *star italic*", "_underscore italic_ and _star italic_"),
+        ("/reasoning _default_ now", "/reasoning _default_ now"),
+        # Word-internal underscores, a digit-joined number and a leading-identifier underscore stay literal.
+        ("snake_case_name", "snake\\_case\\_name"),
+        ("2_000 and _leading_ident", "2\\_000 and \\_leading\\_ident"),
+        # MarkdownV2 has no __bold__: a double run stays literal (pinned so a later change is deliberate).
+        ("__dunder__ stays literal", "\\_\\_dunder\\_\\_ stays literal"),
+        ("_unclosed stays literal", "\\_unclosed stays literal"),
+        # Inner underscores that sit on no boundary are literal inside the italic span.
+        ("_a_b_c_", "_a\\_b\\_c_"),
+        ("Use `_x_` verbatim", "Use `_x_` verbatim"),
+        ("```\n_a_b_\n```", "```\n_a_b_\n```"),
+        # Italic nests with bold, as the star rules already do.
+        ("_text with **bold** inside_", "_text with *bold* inside_"),
+        ("**bold with _italic_ inside**", "*bold with _italic_ inside*"),
+    ],
+)
+def test_underscore_italic_renders_on_word_boundaries(adapter, markdown, expected):
+    """``_italic_`` reaches Telegram as italic, and ``snake_case``/``2_000``/``__dunder__`` stay literal."""
+    out = adapter.format_message(markdown)
+    assert out == expected
+    assert mdv2_error(out) is None
+
+
+def test_busy_status_locale_reply_bolds_its_heading_and_italicises_the_behavior(adapter):
+    """#178710: the ``/busy status`` locale reply closes its bold and italicises the behaviour text."""
+    from agent.i18n import t
+
+    out = adapter.format_message(t("gateway.busy.status", mode="queue", behavior="queues for next turn"))
+    lines = out.splitlines()
+    assert lines[0] == "*Busy input mode:* `queue`"
+    assert lines[1] == "Messages while busy: _queues for next turn_"
+    assert "\\*\\*" not in out
+    assert mdv2_error(out) is None
+
+
+def test_underscore_pairing_does_not_rescan_openers_from_other_lines(adapter):
+    """Italic never crosses a line, so a closing ``_`` must cost O(1) however many openers sit above it."""
+    text = "_a\n" * 8192 + "a_ \n" * 8192
+    started = time.perf_counter()
+    out = adapter.format_message(text)
+    assert time.perf_counter() - started < 2.0
+    assert mdv2_error(out) is None
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["_(session only — add `--global` to persist)_", "_(Requested page {requested} was out of range, showing page {page}.)_",
+     "_(saved for **{platform}** — takes effect on next message)_", "_Usage:_ `/fast`"],
+)
+def test_italic_locale_replies_render_without_literal_underscores(adapter, template):
+    """The gateway ``_x_`` locale strings reach Telegram as italic, not as backslash-escaped underscores."""
+    out = adapter.format_message(template.format(requested=1, page=0, platform="telegram"))
+    assert "\\_" not in out
+    assert mdv2_error(out) is None
+
