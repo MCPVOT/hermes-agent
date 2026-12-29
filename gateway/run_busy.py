@@ -1332,12 +1332,8 @@ class GatewayBusySessionMixin:
     )
 
     def _command_handler_table(self, names) -> dict[str, Any]:
-        return {
-            name: getattr(
-                self, self._COMMAND_HANDLER_ALIASES.get(name, f"_handle_{name.replace('-', '_')}_command"),
-            )
-            for name in names
-        }
+        from gateway.command_handler_table import command_handler_table
+        return command_handler_table(self, names, self._COMMAND_HANDLER_ALIASES)
 
     def _gateway_plain_command_handlers(self):
         """Return ordinary slash handlers shared by idle and busy dispatch."""

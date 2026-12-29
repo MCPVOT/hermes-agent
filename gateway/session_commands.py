@@ -744,8 +744,12 @@ async def execute_command(connection, ref, params, *, dispatch=False):
                 from gateway.session_setting_commands import commit_reasoning_command
                 await commit_reasoning_command(authority, actor, ref,
                                                *GatewayConfigLoadersMixin._parse_reasoning_command_args(arg))
-            handler = runner._command_handler_table((canonical,))[canonical]
-            output = await handler(event)
+            handler = runner._command_handler_table((canonical,)).get(canonical)
+            if handler is None:  # listed for the gateway but this runner has no handler (#143844)
+                from agent.i18n import t
+                output = t('gateway.unknown_command', command=canonical)
+            else:
+                output = await handler(event)
     if canonical in _APPROVAL_COMMANDS:
         # Settle the answered prompt for every viewer now (`approval.settled`), as approval.respond does.
         handle = authority._handle(ref)
