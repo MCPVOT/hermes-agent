@@ -34,7 +34,11 @@ _PENDING_IMAGE_RE = re.compile(
 
 def strip_media_in_place(text: str) -> str:
     """``strip_media_directives_for_display`` for a message that can only grow: blank lines are collapsed only
-    where a directive was cut out, never in text that is already shown."""
+    where a directive was cut out, never in text that is already shown.
+
+    Deliberately cuts only the tag span, never a Markdown wrapper around it: a draft that already
+    showed ``[label](`` must stay a prefix of the next frame (stream contract, prefix-stable drafts);
+    the final frame goes through ``strip_media_directives_for_display`` and unwraps the link."""
     def cut_out(mark: str, text: str) -> str:
         return re.sub(rf"\n*(?:{mark}\n*)+", lambda m: "\n" * min(m.group(0).count("\n"), 2), text)
 

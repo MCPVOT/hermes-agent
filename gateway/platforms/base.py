@@ -1277,13 +1277,33 @@ def _mask_media_scan_text(text: str) -> str:
     return masked
 
 
+_LINK_WRAPPER_BEFORE = re.compile(r'(!?)\[([^\[\]\n]*)\]\($')
+
+
+def _unwrap_media_tag_links(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Widen each tag span to its Markdown link/image wrapper when the tag is the WHOLE destination.
+
+    A model that writes ``[label](MEDIA:/tmp/x.html)`` or ``![alt](MEDIA:/tmp/x.png)`` wrapped the
+    directive in Markdown: deleting only the tag leaves a hollow ``[label]()`` (#178787). Keep the
+    author's label and drop the link syntax (``[`` / ``](`` / ``)`` and an image's ``!``). Only that
+    reported shape matches — the tag must end at the closing ``)`` and its label must hold no
+    brackets — so a tag that is part of a destination (a title, a fragment) keeps the plain deletion.
+    """
+    widened = list(spans)
+    for start, end in spans:
+        if end < len(text) and text[end] == ')' and (wrap := _LINK_WRAPPER_BEFORE.search(text, 0, start)):
+            widened.extend(((wrap.start(), wrap.start(2)), (wrap.end(2), end + 1)))
+    return widened
+
+
 def remove_media_tags(text: str, spans: list[tuple[int, int]]) -> str:
     """Delete the tags at ``spans`` (from ``media_tags``) and, with them, a terminal ``<|eos|>``
-    sentinel, which is a control token and never user content."""
+    sentinel, which is a control token and never user content. A tag that is the whole destination of
+    a Markdown link/image also drops that wrapper, keeping its label (#178787)."""
     start = _terminal_sentinel_start(text)
     if spans and start >= 0:
         spans = [*spans, (start, len(text.rstrip()))]
-    return _delete_spans(text, spans)
+    return _delete_spans(text, _unwrap_media_tag_links(text, spans))
 
 
 _BACKUP_END = re.compile(r"\.(?:" + _MEDIA_EXT_ALTERNATION + r")_\S+(?=\s)", re.IGNORECASE)
