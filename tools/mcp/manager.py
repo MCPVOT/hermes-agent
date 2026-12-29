@@ -512,23 +512,36 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
     semaphore = asyncio.Semaphore(cap) if cap > 0 else None
 
     async def _connect_bounded(name: str, cfg: dict):
-        if semaphore is None:
-            return await _discover_and_register_server(name, cfg)
-        async with semaphore:
-            return await _discover_and_register_server(name, cfg)
+        try:
+            if semaphore is None:
+                return await _discover_and_register_server(name, cfg)
+            async with semaphore:
+                return await _discover_and_register_server(name, cfg)
+        except Exception as exc:
+            # Record as soon as this connect fails, not after the gather: when another server holds
+            # the pass past its deadline the gather never returns, and the pass cleanup would stamp
+            # every name still in ``connecting`` with the generic discovery timeout — overwriting a
+            # fast typed failure (an unresolved ``${env:...}`` header, failure_class
+            # missing_credentials) the user needs to see (#179123). One record, one WARNING, for
+            # both the normal gather and the cancelled pass; a cancellation is not a failure.
+            _note_connect_failed(name, cfg, exc)
+            raise
 
     results = await asyncio.gather(
         *(_connect_bounded(name, cfg) for name, cfg in new_servers.items()),
         return_exceptions=True)
     for name, result in zip(new_servers, results):
-        if isinstance(result, BaseException):
-            command = new_servers.get(name, {}).get("command")
-            message = _note_connect_failure(name, result, new_servers.get(name))
-            logger.warning("Failed to connect to MCP server '%s'%s: %s%s",
-                           name, f" (command={command})" if command else "", message,
-                           _stderr_tail_note(name))
-        else:
+        if not isinstance(result, BaseException):
             _note_connect_success(name)
+
+
+def _note_connect_failed(name: str, config: Optional[Mapping[str, Any]], exc: BaseException) -> str:
+    """Record and log one server's failed connect (the shared failure path of ``_discover_all``)."""
+    command = (config or {}).get("command")
+    message = _note_connect_failure(name, exc, config)
+    logger.warning("Failed to connect to MCP server '%s'%s: %s%s", name,
+                   f" (command={command})" if command else "", message, _stderr_tail_note(name))
+    return message
 
 
 def _run_discovery_pass(new_servers: dict[str, dict]) -> None:

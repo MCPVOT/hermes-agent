@@ -931,3 +931,58 @@ def test_http_header_auth_401_park_wake_reconcile_and_lazy_connect(hermes_home) 
         hermes_home.write_config({"mcp_servers": {}}, merge=False)
         reconcile_mcp_servers_with_config()
         assert registry.get_entry("mcp__auth_park__read_item") is None
+
+
+def _run_pass_with_deadline(factory, timeout: float = 30):
+    """Stand-in for ``_loop._run_on_mcp_loop``: run the pass on a private loop, cancel it at the deadline."""
+    import asyncio
+
+    async def _bounded():
+        return await asyncio.wait_for(factory(), timeout=timeout)
+
+    return asyncio.run(_bounded())
+
+
+def test_a_render_failure_keeps_its_error_when_a_sibling_holds_the_pass_past_its_deadline(
+        hermes_home, monkeypatch, caplog) -> None:
+    """Regression for #179123: a server that fails closed on an unresolved ``${env:...}`` header
+    before any request keeps its named error when another server holds the discovery pass past its
+    deadline; only the server that was still connecting gets the generic timeout."""
+    import asyncio
+
+    from tools.mcp import manager, models
+    from tools.mcp.connection import MCPServerTask
+
+    started: list[str] = []
+
+    async def fake_start(self, config):
+        started.append(self.name)
+        await asyncio.Event().wait()  # still connecting when the pass gives up
+
+    monkeypatch.setattr(MCPServerTask, "start", fake_start)
+    monkeypatch.setattr(manager._loop, "_run_on_mcp_loop", _run_pass_with_deadline)
+    monkeypatch.setattr(models, "_MCP_DISCOVERY_PASS_MAX_SEC", 0.5)
+
+    new_servers = {
+        "example": {"url": "https://mcp.example.invalid/mcp",
+                    "headers": {"Authorization": "Bearer ${env:EXAMPLE_MCP_TOKEN}"}},
+        "slow": {"url": "https://mcp.example.invalid/slow"},
+    }
+    store = get_runtime_store()
+    with store.lock:
+        store.connecting.update(new_servers)
+
+    with caplog.at_level("WARNING"), pytest.raises(TimeoutError):
+        manager._run_discovery_pass(new_servers)
+
+    assert started == ["slow"] and store.servers == {}
+    assert "slow" not in store.connecting and "example" not in store.connecting
+    assert store.connect_errors["slow"] == "Connection attempt timed out during discovery"
+    example_error = store.connect_errors["example"]
+    assert example_error.startswith("MCP server 'example': ") and "${env:EXAMPLE_MCP_TOKEN}" in example_error
+    assert "timed out" not in example_error and "still connecting" not in example_error
+    logged = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    specific = [m for m in logged if "Failed to connect to MCP server 'example'" in m]
+    stale = [m for m in logged if "still connecting" in m]
+    assert len(specific) == 1 and len(stale) == 1
+    assert "slow" in stale[0] and "example" not in stale[0]
