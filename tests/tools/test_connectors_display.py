@@ -13,6 +13,8 @@ from unittest.mock import patch
 import pytest
 
 from tools.connectors import live
+from tools.connectors.contract import SettleReason
+from tools.connectors.display import DisplayOperation
 from tools.connectors.run import apply_answer
 from tools.connectors.tool import manage_connections
 
@@ -69,3 +71,33 @@ def test_display_without_a_card_returns_the_status_list_at_once():
     assert {row["connector"]: row["connected"] for row in out["connectors"]}["gmail"] is True
     assert "desktop app" in out["note"]
     assert live.current("s1") is None
+
+
+@pytest.mark.parametrize("raw", ["{bad", "5", "[]", '"x"', "null", ""])
+def test_a_malformed_card_answer_is_ignored_and_leaves_the_card_open(raw):
+    """Regression for #178952: a non-JSON or non-object answer reads as no answer, as the mcp and
+    catalog cards already do — no decoder error, nothing said, and the operation stays unsettled."""
+    operation = DisplayOperation([], session_key="***", suggested=["slack"])
+
+    apply_answer(operation, raw)
+
+    assert operation.said is None
+    assert not operation.settled and operation.settled_by is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "said", "settled"),
+    [
+        ({"said": "  maybe later "}, "maybe later", True),
+        ({"settled_by": "continue"}, None, True),
+        ({}, None, False),
+    ],
+)
+def test_a_valid_card_answer_keeps_its_behaviour(answer, said, settled):
+    operation = DisplayOperation([], session_key="***", suggested=["slack"])
+
+    apply_answer(operation, json.dumps(answer))
+
+    assert operation.said == said
+    assert operation.settled is settled
+    assert operation.settled_by is (SettleReason.continue_ if settled else None)

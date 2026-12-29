@@ -28,7 +28,14 @@ class DisplayOperation(ConnectionOperation):
 
 
 def apply_answer(operation: DisplayOperation, raw: str) -> None:
-    answer = json.loads(raw)
+    """The card's ``connection.respond`` for a display operation: words typed in the composer (any
+    answer settles it) or Continue. A malformed answer reads as no answer, like the mcp and catalog
+    cards: the operation stays open for the deadline or /stop."""
+    try:
+        answer = json.loads(raw)
+    except (TypeError, ValueError):
+        answer = {}
+    answer = answer if isinstance(answer, dict) else {}
     said = str(answer.get("said") or "").strip()
     if said:
         operation.said = said
