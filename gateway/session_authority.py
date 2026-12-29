@@ -1898,21 +1898,46 @@ class SessionAuthority:
             # The FIFO is moving again (or empty): the next pause is a new episode.
             live.pause_notified_at = None
             if row is None:
+                if await self._at_idle(ref, live):
+                    continue
+                return
+            if not await self._run_claimed(ref, live, row):
+                return
+
+    async def _at_idle(self, ref, live):
+        """The idle exit's close work; True when input scheduled meanwhile must be claimed.
+
+        Runs under the claim's storage retry: a ``StoreContention`` in the idle receipt read (or the
+        close write after it) ended the drain task, and input admitted during the wait had only set
+        ``rescan`` on that dead drain, so nothing claimed it (#178417)."""
+        backoff = 0.0
+        while True:
+            try:
                 from gateway.session_acp_lifecycle import end_idle_acp_session
                 # A write (idle check + stamp in one txn): off-loop. Input scheduled meanwhile set
                 # ``rescan`` on this still-live drain, which must claim it rather than exit.
                 await tracked_write(self, partial(end_idle_acp_session, self, ref.session_id))
                 if live.rescan:
-                    continue
+                    return True
                 from gateway.session_viewer_close import settle_viewer_close
                 await settle_viewer_close(self, ref.session_id)  # a close that arrived mid-turn
                 if live.rescan:
-                    continue
-                from gateway.session_prompt_suggestion import retire_or_offer_at_idle
-                retire_or_offer_at_idle(self, ref, live)
-                return
-            if not await self._run_claimed(ref, live, row):
-                return
+                    return True
+                break
+            except (CorruptStoreError, StoreReplaced):
+                raise
+            except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
+                if self._drain_stopping(ref, live):
+                    return False
+                backoff = min(max(backoff * 2, _CLAIM_RETRY_MIN_S), _CLAIM_RETRY_MAX_S)
+                import logging
+                logging.getLogger(__name__).warning(
+                    'Session %s idle exit deferred by storage (%r); retrying in %.1fs',
+                    ref.session_id, exc, backoff)
+                await asyncio.sleep(backoff)
+        from gateway.session_prompt_suggestion import retire_or_offer_at_idle
+        retire_or_offer_at_idle(self, ref, live)
+        return False
 
     async def _run_claimed(self, ref, live, row, *, resume=None):
         """Execute and settle one claimed admission; False when the drain must stop after it."""
