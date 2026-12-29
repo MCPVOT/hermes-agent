@@ -223,6 +223,20 @@ class ProcessSession:
             self.output_dropped = (self.output_dropped + self.output_buffer[:cut])[-CONTEXT_CHARS - LONG_RUN_CHARS:]
             self.output_buffer = self.output_buffer[cut:]
 
+    @property
+    def survives_lifecycle_sweep(self) -> bool:
+        """Whether an agent-lifecycle sweep (session end, compression, turn timeout, agent close,
+        graceful gateway shutdown) must leave this session running.
+
+        An explicitly persisted job (#41225), or one Hermes spawned into its own transient systemd
+        scope (``systemd_unit``): the scope sits outside the gateway cgroup, so a graceful restart
+        cannot take the job down and startup checkpoint recovery re-adopts it (#178927). A
+        still-pending scope stop is never exempt: an explicit stop was already issued and failed,
+        so the sweeps keep retrying it until the unit is gone."""
+        if self._scope_stop_pending:
+            return False
+        return self.persist_on_release or bool(self.systemd_unit)
+
     def mark_exited(self, exit_code, reason: str = "exited", source: str = "") -> bool:
         """Record an exit unless one is already recorded: the first observer's result (a raced kill,
         an env-close settlement, a reconcile) stands. Returns whether it recorded. Hold ``self._lock``."""
@@ -1909,6 +1923,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 entry["notify_on_complete"] = True
             if s.persist_on_release:
                 entry["persist_on_release"] = True
+            if s.systemd_unit:
+                entry["systemd_unit"] = s.systemd_unit
+            if s.survives_lifecycle_sweep:
+                entry["survives_lifecycle_sweep"] = True
             if s.exited:
                 entry["exit_code"] = s.exit_code
                 entry["exited_at"] = s.exited_at
@@ -1990,10 +2008,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return frozenset(s.id for s in list(self._running.values()) if s.owner_task_id == task_id and not s.exited)
 
     # Kill sources that are agent-lifecycle cleanup (session end / compression / error
-    # recovery / turn abandon), not a deliberate stop: those must skip persist_on_release
-    # sessions. An explicit stop (process_manage kill, CLI /stop) passes its own source
+    # recovery / turn abandon / graceful gateway shutdown), not a deliberate stop: those must
+    # skip sessions that survive a lifecycle sweep (persisted, or already scope-isolated).
+    # A graceful restart (SIGTERM, `systemctl --user restart hermes-gateway`) is a lifecycle
+    # event, not a user stop, so it leaves those jobs for startup checkpoint recovery (#178927).
+    # An explicit stop (process_manage kill, CLI /stop, gateway /stop) passes its own source
     # string and still reaches them.
-    _LIFECYCLE_KILL_SOURCES = frozenset({"kill_all", "gateway_turn_timeout", "agent_close"})
+    _LIFECYCLE_KILL_SOURCES = frozenset({"kill_all", "gateway_turn_timeout", "agent_close", "gateway_shutdown"})
 
     def kill_started_since(self, task_id: str, baseline_ids, *, source: str) -> int:
         """Kill ``task_id`` processes created after ``baseline_ids``. Output is
@@ -2008,12 +2029,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         Returns how many it stopped. A session whose systemd scope did not stop is not counted
         (its descendants may live on), and a later sweep retries it even after it finished.
 
-        Sessions with ``persist_on_release=True`` are skipped when ``source`` is an
-        agent-lifecycle sweep (the default ``kill_all`` release path, a gateway turn
-        timeout, or ``agent_close``): an explicitly persisted background job must survive
-        session end / compression / error recovery (#41225). An explicit operator stop
-        (``process.kill`` via process_manage, CLI /stop) passes its own source and still
-        reaches them, so the user can always stop a persisted process on purpose."""
+        Sessions that survive a lifecycle sweep (``survives_lifecycle_sweep``: an explicitly
+        persisted job #41225, or one Hermes spawned into its own systemd scope, outside the
+        gateway cgroup) are skipped when ``source`` is an agent-lifecycle sweep (the default
+        ``kill_all`` release path, a gateway turn timeout, ``agent_close``, or the graceful
+        ``gateway_shutdown``): a graceful restart must leave them for startup checkpoint
+        recovery to re-adopt (#178927). An explicit operator stop (``process.kill`` via
+        process_manage, CLI /stop, gateway /stop) passes its own source and still reaches
+        them, so the user can always stop a process on purpose. A session whose scope stop is
+        still pending is never exempt — the sweep keeps retrying that stop."""
         from terminal_backends.hosted_scope import sandbox_visible
         lifecycle = source in self._LIFECYCLE_KILL_SOURCES
         # A sweep reaches only the current activity's own processes; a hosted agent's run in its
@@ -2023,7 +2047,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 s for s in (*self._running.values(), *self._finished.values())
                 if (task_id is None or s.owner_task_id == task_id) and sandbox_visible(s.sandbox_key)
                 and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending)
-                and not (lifecycle and s.persist_on_release)
+                and not (lifecycle and s.survives_lifecycle_sweep)
             ]
         results = [self.kill_process(s.id, source=source, consume_output=consume_output) for s in targets]
         return sum(

@@ -188,10 +188,12 @@ class ClientLifecycleMixin:
             owners = getattr(self, "_process_owner_task_ids", ())
             for process in process_registry.list_sessions():
                 if process["owner_task_id"] in owners and process["status"] == "running":
-                    # An explicitly persisted job (terminal persist_on_release=true) survives
-                    # agent close — session end, compression, error recovery (#41225). The
+                    # A job that survives a lifecycle sweep — an explicitly persisted one
+                    # (terminal persist_on_release=true, #41225), or one in its own systemd
+                    # scope outside the gateway cgroup (#178927) — outlives agent close:
+                    # session end, compression, error recovery, graceful gateway restart. The
                     # user can still stop it on purpose via process_manage kill.
-                    if process.get("persist_on_release"):
+                    if process.get("survives_lifecycle_sweep") or process.get("persist_on_release"):
                         continue
                     process_registry.kill_process(
                         process["session_id"], source="agent_close", consume_output=True,

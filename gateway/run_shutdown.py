@@ -1527,8 +1527,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
         def _kill_processes() -> None:
             from terminal_backends.process_registry import process_registry
-            # Host shutdown: kill even persist_on_release jobs or they become
-            # PPID=1 orphans (#41225/#46778); an explicit source reaches them.
+            # A graceful restart is a lifecycle sweep, not an operator stop: persisted jobs and
+            # jobs in their own systemd scope stay alive and startup checkpoint recovery
+            # re-adopts them (#178927). In-cgroup tool subprocesses are killed as before
+            # (#8202/#41225/#46778).
             _count_step(
                 "Shutdown (%s): killed %d tool subprocess(es)",
                 lambda: process_registry.kill_all(source="gateway_shutdown"))

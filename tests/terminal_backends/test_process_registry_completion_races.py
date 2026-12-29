@@ -469,7 +469,10 @@ def test_bulk_cleanup_does_not_count_a_failed_scope_stop_and_retries_it(monkeypa
 
     monkeypatch.setattr(registry, "kill_process", root_exits_first)
 
-    assert registry.kill_all() == 0
+    # An explicit operator stop picks the running scoped session; the lifecycle sweeps below only
+    # retry the failed stop because it is pending (a scoped session nothing tried to stop is left
+    # alone by lifecycle sweeps, #178927).
+    assert registry.kill_all(source="process.kill") == 0
     assert session.id in registry._finished
     assert registry.kill_all() == 0, "the scope still did not stop"
     assert stops == [True], "the finished session's scope stop was not retried"
