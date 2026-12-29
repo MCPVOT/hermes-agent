@@ -278,6 +278,33 @@ _HERMES_GATEWAY_LABEL_RE = re.compile(r"(?i)\bhermes[.\-]?gateway\b")
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
 _SHELL_OPTIONS_WITH_VALUES = frozenset({"-O", "+O", "-o", "+o"})
 _SHELL_COMMAND_FLAGS = {"-c", "--command"}
+
+
+def _shell_option_takes_value(argument: str) -> bool:
+    """Whether *argument* is a shell option whose value is the NEXT argument.
+
+    Bash and POSIX shells bundle short options into one token (``bash -euo pipefail``): a cluster
+    ending in ``o``/``O`` still takes its option name from the next argument, so that token is a
+    value, never the script operand (#178851). ``+`` forms exist too (``bash +euo pipefail``); a
+    cluster with a glued value (``-o=pipefail``) or ending in another option consumes nothing.
+    """
+    if argument in _SHELL_OPTIONS_WITH_VALUES:
+        return True
+    return (len(argument) > 2 and argument[0] in ("-", "+") and argument[1] != "-"
+            and "=" not in argument and argument[-1] in ("o", "O"))
+
+
+def _is_shell_command_flag(argument: str) -> bool:
+    """Whether *argument* tells the shell the NEXT argument is the command string (``-c``).
+
+    A single-dash cluster carrying ``c`` (``bash -ec 'cmd'``) sets the same flag; a cluster ending
+    in the value-taking ``o``/``O`` spends the next token on that value instead."""
+    if argument in _SHELL_COMMAND_FLAGS:
+        return True
+    return (len(argument) > 2 and argument[0] == "-" and argument[1] != "-" and "c" in argument[1:]
+            and argument[-1] not in ("o", "O"))
+
+
 _MAX_REFERENCED_SCRIPT_BYTES = 1024 * 1024
 _MAX_REFERENCED_SCRIPT_DEPTH = 8
 _CONTROL_CHARS = frozenset(";&|()")
@@ -1164,16 +1191,17 @@ def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterat
             if argument == "--":
                 arg_index += 1
                 break
-            if argument in _SHELL_COMMAND_FLAGS:
+            if _is_shell_command_flag(argument):
+                arg_index = len(arguments)  # the command string is a payload, not a script operand
                 break
-            if argument in _SHELL_OPTIONS_WITH_VALUES:
+            if _shell_option_takes_value(argument):
                 arg_index += 2
                 continue
-            if argument.startswith("-"):
+            if argument.startswith(("-", "+")):
                 arg_index += 1
                 continue
             break
-        if arg_index < len(arguments) and arguments[arg_index] not in _SHELL_COMMAND_FLAGS:
+        if arg_index < len(arguments):
             yield from ((path, True) for path in _resolved_or_nothing(arguments[arg_index], cwd))
         return
 
@@ -1212,7 +1240,7 @@ def _iter_shell_command_payloads(command: str) -> Iterator[str]:
             continue
         arguments = segment[index + 1 :]
         for arg_index, argument in enumerate(arguments[:-1]):
-            if argument in _SHELL_COMMAND_FLAGS:
+            if _is_shell_command_flag(argument):
                 yield arguments[arg_index + 1]
                 break
 
