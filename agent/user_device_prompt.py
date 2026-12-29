@@ -62,11 +62,10 @@ def _machine_lines(machine: Mapping[str, Any]) -> list[str]:
     return [f"{line}; {known}" if known else line, *([f"  User's note: {note}"] if note else [])]
 
 
-def connected_machines_block(machines: tuple[Mapping[str, Any], ...]) -> str:
-    tools = ", ".join(DEVICE_TOOL_NAMES)
+def connected_machines_block(machines: tuple[Mapping[str, Any], ...], tools: tuple[str, ...]) -> str:
     lines = [
         CONNECTED_MACHINES_HEADER,
-        f"You can also run tools with a `device` parameter ({tools}) on these saved SSH machines by passing "
+        f"You can also run tools with a `device` parameter ({', '.join(tools)}) on these saved SSH machines by passing "
         "`device=\"<id>\"`. Each machine keeps its own files, shell state and working directory, separate from "
         f"your default machine ({agent_host_summary()}):",
     ]
@@ -75,15 +74,29 @@ def connected_machines_block(machines: tuple[Mapping[str, Any], ...]) -> str:
     return "\n".join(lines)
 
 
+def agent_device_tools(agent: Any) -> tuple[str, ...]:
+    """The device-capable tools *agent*'s own tool surface carries (``DEVICE_TOOL_NAMES`` order).
+
+    The schemas put ``device`` only on a tool the agent actually has, so the prompt describes the
+    user's computer and saved SSH machines only for those tools, and names only the ones present:
+    a profile without any of them (a ``todo``-only toolset) gets no machine addresses, users,
+    home directories or notes it could never reach (#179215).
+    """
+    names = {(tool.get("function") or {}).get("name") for tool in (getattr(agent, "tools", None) or ())
+             if isinstance(tool, Mapping)}
+    return tuple(name for name in DEVICE_TOOL_NAMES if name in names)
+
+
 def agent_user_device_block(agent: Any) -> str:
-    """The prompt block(s) for *agent*'s user device and enabled SSH machines; ``""`` when neither exists."""
+    """The prompt block(s) for *agent*'s user device and enabled SSH machines; ``""`` when neither applies."""
     device = agent_user_device(agent)
-    machines = agent_machines(agent)
+    tools = agent_device_tools(agent)
+    machines = agent_machines(agent) if tools else ()
     blocks = []
     if device:
         blocks.append(user_device_block(device))
     if machines:
-        blocks.append(connected_machines_block(machines))
+        blocks.append(connected_machines_block(machines, tools))
     return "\n\n".join(blocks)
 
 
@@ -113,9 +126,10 @@ def stored_prompt_matches_device(agent: Any, prompt: str) -> bool:
     this agent was built for (or none, when absent). New hardware facts or an edited note are for new
     chats: they never rebuild this one's cached prompt."""
     device = agent_user_device(agent)
-    machines = agent_machines(agent)
+    tools = agent_device_tools(agent)
+    machines = agent_machines(agent) if tools else ()
     u_block = user_device_block(device) if device else None
-    m_block = connected_machines_block(machines) if machines else None
+    m_block = connected_machines_block(machines, tools) if machines else None
     user_ok = _identity(_prompt_section(prompt, USER_DEVICE_HEADER)) == _identity(u_block)
     machines_ok = _identity(_prompt_section(prompt, CONNECTED_MACHINES_HEADER)) == _identity(m_block)
     return user_ok and machines_ok

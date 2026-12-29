@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent.conversation_loop import _stored_prompt_matches_runtime
-from agent.user_device_prompt import CONNECTED_MACHINES_HEADER, agent_user_device_block
+from agent.user_device_prompt import (
+    CONNECTED_MACHINES_HEADER, agent_user_device_block, stored_prompt_matches_device)
 from hermes_cli import gateway_connections as store
 from terminal_backends.backends import _build_ssh_env, bound_env_type, task_env_type
 from terminal_backends.ssh import SSHEnvironment
@@ -520,3 +521,43 @@ def test_unsafe_dash_host_is_filtered_and_ssh_command_terminates_options(monkeyp
         assert cmd[-2:] == ["--", "devbox"]
     finally:
         env.cleanup()
+
+
+def test_no_connected_machines_section_without_a_device_tool(monkeypatch, tmp_path):
+    """Regression for #179215: a profile with none of the device tools has no saved machines in its
+    prompt — the schemas give those tools no ``device`` parameter, so the section would list
+    machines (address, user, home, note) the agent cannot reach — and its stored prompt still
+    matches on resume instead of being rebuilt every turn."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store.save_connection({"kind": "ssh", "label": "Devbox", "host": "devbox.lan", "user": "alice",
+                           "agentExec": True})
+
+    agent, _ = _build_agent(None, toolsets=("todo",))
+    assert not any(tool["function"]["name"] in DEVICE_TOOL_NAMES for tool in agent.tools)
+    assert agent_user_device_block(agent) == ""
+    assert stored_prompt_matches_device(agent, "identity\n\nModel: m\nProvider: p")
+
+
+def test_connected_machines_section_names_only_the_device_tools_the_agent_has(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store.save_connection({"kind": "ssh", "label": "Devbox", "host": "devbox.lan", "user": "alice",
+                           "agentExec": True})
+
+    agent, _ = _build_agent(None, toolsets=("terminal",))
+    block = agent_user_device_block(agent)
+
+    assert block.startswith(CONNECTED_MACHINES_HEADER)
+    assert "a `device` parameter (terminal) on these saved SSH machines" in block
+    assert "`devbox`" in block and "read_file" not in block
+    assert stored_prompt_matches_device(agent, f"identity\n\n{block}\n\nModel: m\nProvider: p")
+
+
+def test_a_stock_device_tool_surface_keeps_the_full_section(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store.save_connection({"kind": "ssh", "label": "Devbox", "host": "devbox.lan", "user": "alice",
+                           "agentExec": True})
+
+    agent, _ = _build_agent(None, toolsets=("terminal", "file"))
+    block = agent_user_device_block(agent)
+
+    assert f"a `device` parameter ({', '.join(DEVICE_TOOL_NAMES)}) on these saved SSH machines" in block
