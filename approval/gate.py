@@ -1729,13 +1729,14 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
 
 def check_dangerous_command(command: str, env_type: str,
                             approval_callback=None,
-                            has_host_access: bool = False) -> dict:
+                            has_host_access: bool = False, *, cwd: Optional[str] = None) -> dict:
     """The terminal guard's verdict for a caller outside the terminal tool (a plugin running
     commands on another machine). Same floors, unattended modes and session grants as
     :func:`check_all_command_guards`, which it differs from only by never consuming the terminal
     tool's prepared batch verdict: a second entry point with looser rules is a bypass anyone can
-    reach by calling it. Returns ``{"approved": True/False, "message": str or None, ...}``."""
-    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=False)
+    reach by calling it. Returns ``{"approved": True/False, "message": str or None, ...}``.
+    ``cwd``: the directory the command will run in; named in the prompt (#176242)."""
+    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=False, cwd=cwd)
 
 
 def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", approval_callback=None,
@@ -1808,15 +1809,26 @@ def check_preconfirmed_command_guards(command: str, env_type: str, has_host_acce
 
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+                             has_host_access: bool = False, *, cwd: Optional[str] = None) -> dict:
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
-    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
-    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=True)
+    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow.
+    ``cwd``: the directory the command will run in (resolved workdir > session cd > default);
+    named in the prompt so a person sees where it lands (#176242)."""
+    return _command_guards(command, env_type, approval_callback, has_host_access, use_prepared=True, cwd=cwd)
+
+
+def _cwd_prefix(cwd: str) -> str:
+    """``[runs in '<cwd>']``: the prompt prefix naming where a command executes (#176242).
+
+    A single quote in the path would close the quoted span early, so it is backslash-escaped; spaces
+    stay readable inside the quotes."""
+    quoted = cwd.replace("'", "\\'")
+    return f"[runs in '{quoted}']"
 
 
 def _command_guards(command: str, env_type: str, approval_callback, has_host_access: bool, *,
-                    use_prepared: bool) -> dict:
+                    use_prepared: bool, cwd: Optional[str] = None) -> dict:
     if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
         return floor
 
@@ -1855,9 +1867,14 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     if pending is None:
         return _approved_with_provenance(findings, scopes)
     keys, description = pending
+    prefixes = []
     from tools.user_device.binding import current_machine_id  # health: allow PLC0415 -- breaks circular import with tools.terminal_tool
     if machine_id := current_machine_id():
-        description = f"[machine: {machine_id}] {description}"
+        prefixes.append(f"[machine: {machine_id}]")
+    if cwd:  # where the command lands: the one thing a chat approval cannot show otherwise (#176242)
+        prefixes.append(_cwd_prefix(cwd))
+    if prefixes:
+        description = f"{' '.join(prefixes)} {description}"
     # One combined prompt; a session/always answer persists every key in it.
     return _human_decision(
         _COMMAND_GATE, command=command, description=description,

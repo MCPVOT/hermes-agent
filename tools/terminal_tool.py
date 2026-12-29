@@ -174,11 +174,11 @@ def _docker_has_host_access(config: dict[str, Any]) -> bool:
 
 
 def _check_all_guards(command: str, env_type: str,
-                      has_host_access: bool = False) -> dict:
+                      has_host_access: bool = False, cwd: Optional[str] = None) -> dict:
     """Delegate to the consolidated command guard with the CLI callback."""
     return _check_all_guards_impl(command, env_type,
                                   approval_callback=_get_approval_callback(),
-                                  has_host_access=has_host_access)
+                                  has_host_access=has_host_access, cwd=cwd)
 
 
 from terminal_backends.environment import EnvironmentConnectionError
@@ -1293,9 +1293,11 @@ class _ApprovalVerdict:
     approved_run: bool = False
 
 
-def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool) -> _ApprovalVerdict:
+def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool,
+                         cwd: Optional[str] = None) -> _ApprovalVerdict:
     """Run the command guards; ``force`` skips the approval layers but not the floor
-    (``check_preconfirmed_command_guards``).
+    (``check_preconfirmed_command_guards``). ``cwd`` is the resolved command directory, shown
+    in the approval prompt (#176242).
     Raises :class:`_Rejected` when the command may not run (denied, or pending
     gateway approval)."""
     has_host_access = _docker_has_host_access(config)
@@ -1304,7 +1306,7 @@ def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *,
         if approval["approved"]:
             return _ApprovalVerdict(approved_run=True)
     else:
-        approval = _check_all_guards(command, env_type, has_host_access=has_host_access)
+        approval = _check_all_guards(command, env_type, has_host_access=has_host_access, cwd=cwd)
     if not approval["approved"]:
         if approval.get("status") == "pending_approval":  # gateway ask mode
             raise _Rejected(_error_json(
@@ -1770,8 +1772,13 @@ def terminal_tool(
             cwd_key = session_cwd_key(task_id)
             _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
             # Pre-exec security checks (floors + dangerous command detection);
-            # force: the caller already vetted the command; the floor still runs.
-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            # force: the caller already vetted the command; the floor still runs. The resolved
+            # directory goes along so the prompt says where the command lands (#176242).
+            approval_cwd = _resolve_command_cwd(
+                workdir=workdir, default_cwd=plan.cwd, session_key=cwd_key, env_type=env_type,
+                mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd, env=env,
+            )
+            verdict = _run_approval_guards(command, env_type, plan.config, force=force, cwd=approval_cwd)
             if env is None:  # the stand-in had no backend to read a script the command names from; read it now
                 env = _acquire_env(plan, task_id)
                 _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
