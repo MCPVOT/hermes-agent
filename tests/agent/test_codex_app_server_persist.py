@@ -104,6 +104,116 @@ def test_codex_user_interrupt_is_reported_and_cleared():
     agent.clear_interrupt.assert_called_once_with()
     assert agent._interrupt_requested is False
 
+def _codex_agent(tmp_path, sid):
+    """A real AIAgent bound to a fresh store, pre-bound to a caller-supplied codex session."""
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, sid, "telegram", model="codex")
+    agent = AIAgent(
+        api_key="test-key",
+        base_url="https://openrouter.ai/api/v1",
+        quiet_mode=True,
+        skip_context_files=True,
+        skip_memory=True,
+        persistence=db,
+        session_id=sid,
+    )
+    agent._session_db_created = True
+    agent._codex_session_prompt = None  # seeded session: no recorded composition to compare
+    agent.tool_progress_callback = None
+    agent.valid_tool_names = set()
+    agent._iters_since_skill = 0
+    agent._skill_nudge_interval = 0
+    return db, agent
+
+
+def _queue_partial_answer(client):
+    """An agentMessage streaming deltas that never reaches item/completed."""
+    client.queue_notification("item/started", threadId="t", turnId="tu1",
+                              item={"type": "agentMessage", "id": "m1", "text": ""})
+    client.queue_notification("item/agentMessage/delta", threadId="t", turnId="tu1",
+                              itemId="m1", delta="PARTIAL_ANSWER")
+
+
+def test_interrupted_codex_turn_persists_streamed_text_instead_of_the_placeholder(tmp_path):
+    """#171232 Case A: deltas then cancel — the streamed text is the persisted assistant row and the
+    run output, not the generic failed_turn placeholder."""
+    from agent.conversation_loop import _close_durable_failed_turn
+    from session_rules.turns import FAILED_TURN_DISPLAY_KIND
+    from tests.agent.transports.test_codex_app_server_session import FakeClient, make_session
+
+    db, agent = _codex_agent(tmp_path, "sess-codex-partial")
+    try:
+        client = FakeClient()
+        _queue_partial_answer(client)
+        client.queue_notification("turn/completed", threadId="t",
+                                  turn={"id": "tu1", "status": "interrupted", "error": None})
+        agent._codex_session = make_session(client)
+        messages = [{"role": "user", "content": "USER_TURN"}]
+        agent._flush_messages_to_session_db(messages)
+        result = run_codex_app_server_turn(agent, user_message="USER_TURN", original_user_message="USER_TURN",
+                                           messages=messages, effective_task_id="task-1")
+        _close_durable_failed_turn(agent, result)
+
+        assert result["final_response"] == "PARTIAL_ANSWER"
+        assert result["partial"] is True
+        rows = transcript_rows(db, "sess-codex-partial", TranscriptRead(view=TranscriptView.ALL))
+        assert [r["content"] for r in rows].count("PARTIAL_ANSWER") == 1
+        assert not any(r.get("display_kind") == FAILED_TURN_DISPLAY_KIND for r in rows)
+    finally:
+        db.close()
+
+
+def test_dead_app_server_after_deltas_persists_the_streamed_text(tmp_path):
+    """#171232 Case B: the child dies mid-stream after deltas — same settle."""
+    from agent.conversation_loop import _close_durable_failed_turn
+    from tests.agent.transports.test_codex_app_server_session import DyingClient, make_session
+
+    class _DyingWithDeltas(DyingClient):
+        def __init__(self):
+            super().__init__()
+            _queue_partial_answer(self)
+
+    db, agent = _codex_agent(tmp_path, "sess-codex-died")
+    try:
+        agent._codex_session = make_session(_DyingWithDeltas())
+        messages = [{"role": "user", "content": "USER_TURN"}]
+        agent._flush_messages_to_session_db(messages)
+        result = run_codex_app_server_turn(agent, user_message="USER_TURN", original_user_message="USER_TURN",
+                                           messages=messages, effective_task_id="task-1")
+        _close_durable_failed_turn(agent, result)
+
+        assert result["final_response"] == "PARTIAL_ANSWER"
+        assert "exited unexpectedly" in (result["error"] or "")
+        rows = transcript_rows(db, "sess-codex-died", TranscriptRead(view=TranscriptView.ALL))
+        assert [r["content"] for r in rows].count("PARTIAL_ANSWER") == 1
+    finally:
+        db.close()
+
+
+def test_codex_crash_before_any_delta_still_writes_the_failed_turn_placeholder(tmp_path):
+    """Nothing streamed: the honest failed_turn placeholder is still the row."""
+    from agent.conversation_loop import _close_durable_failed_turn
+    from agent.turn_failure_copy import FAILED_TURN_NOTICE
+    from session_rules.turns import FAILED_TURN_DISPLAY_KIND
+    from tests.agent.transports.test_codex_app_server_session import DyingClient, make_session
+
+    db, agent = _codex_agent(tmp_path, "sess-codex-nodelta")
+    try:
+        agent._codex_session = make_session(DyingClient())
+        messages = [{"role": "user", "content": "USER_TURN"}]
+        agent._flush_messages_to_session_db(messages)
+        result = run_codex_app_server_turn(agent, user_message="USER_TURN", original_user_message="USER_TURN",
+                                           messages=messages, effective_task_id="task-1")
+        _close_durable_failed_turn(agent, result)
+
+        assert result["final_response"] == ""
+        rows = transcript_rows(db, "sess-codex-nodelta", TranscriptRead(view=TranscriptView.ALL))
+        placeholders = [r for r in rows if r.get("display_kind") == FAILED_TURN_DISPLAY_KIND]
+        assert [r["content"] for r in placeholders] == [FAILED_TURN_NOTICE]
+    finally:
+        db.close()
+
+
 def test_codex_turn_persists_each_message_exactly_once():
     """The user turn (flushed at turn start) must not be duplicated; the
     projected assistant message must land once.  Uses a real store and the

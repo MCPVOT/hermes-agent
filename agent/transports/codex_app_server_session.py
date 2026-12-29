@@ -604,8 +604,28 @@ class CodexAppServerSession:
             timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
             on_note=on_note, accept_final_text_at_deadline=True,
         )
+        self._settle_streamed_partial(result, projector)
         with self._active_turn_lock:
             self._active_turn_id = None
+
+    @staticmethod
+    def _settle_streamed_partial(result: TurnResult, projector: CodexEventProjector) -> None:
+        """Make the text already streamed to the user the turn's reply when the turn ends uncompleted.
+
+        ``item/agentMessage/delta`` chunks go straight to the display; when the turn is cancelled or the
+        app-server dies (or hits the deadline) before that item's ``item/completed``, they are projected
+        as the partial assistant row and carried as ``final_text`` — otherwise the transcript and run
+        output kept only the generic failed-turn placeholder (#171232). A turn with nothing streamed
+        keeps ``final_text`` empty, so the placeholder stays the honest empty state; a completed turn
+        never settles here. A partial after an already-completed message is kept beside it.
+        """
+        if not result.interrupted and result.error is None:
+            return
+        partial = projector.settle_partial()
+        if not partial.messages:
+            return
+        result.projected_messages.extend(partial.messages)
+        result.final_text = result.final_text or (partial.final_text or "")
 
     def _drive_turn(
         self, result: TurnResult, *, turn_timeout: float, notification_poll_timeout: float,

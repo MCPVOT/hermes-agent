@@ -44,12 +44,31 @@ class CodexEventProjector:
 
     def __init__(self) -> None:
         self._pending_reasoning: list[str] = []
+        # Streamed ``item/agentMessage/delta`` text of agentMessage items still open (item/started
+        # seen, no item/completed yet): what the user has already been shown. A turn that ends
+        # interrupted or with a dead app-server before that completion settles this text as its
+        # partial assistant row (#171232); a completed item clears its buffer.
+        self._open_text: dict[str, list[str]] = {}
+        self._completed_agent_ids: set[str] = set()
 
     def project(self, notification: dict) -> ProjectionResult:
-        """Project one notification; only ``item/completed`` materializes messages (deltas are display-only)."""
-        if notification.get("method", "") != "item/completed":
+        """Project one notification; only ``item/completed`` materializes messages (deltas are display-only
+        and kept only for a possible partial settle)."""
+        method = notification.get("method", "")
+        params = (notification.get("params", {}) or {})
+        if method == "item/agentMessage/delta":
+            self._buffer_answer_delta(params)
             return ProjectionResult()
-        item = (notification.get("params", {}) or {}).get("item") or {}
+        if method == "item/started":
+            item = params.get("item") or {}
+            if item.get("type") == "agentMessage":
+                item_id = str(item.get("id") or "")
+                if item_id not in self._completed_agent_ids:
+                    self._open_text.setdefault(item_id, [])
+            return ProjectionResult()
+        if method != "item/completed":
+            return ProjectionResult()
+        item = params.get("item") or {}
         item_type = item.get("type") or ""
         item_id = item.get("id") or ""
         if item_type == "agentMessage":
@@ -73,8 +92,39 @@ class CodexEventProjector:
             self._pending_reasoning = []
         return msg
 
+    def _buffer_answer_delta(self, params: dict) -> None:
+        delta = params.get("delta")
+        if not isinstance(delta, str) or not delta:
+            return
+        item_id = str(params.get("itemId") or params.get("item_id") or "")
+        if item_id in self._completed_agent_ids:
+            return  # a late duplicate delta of an item that already completed
+        self._open_text.setdefault(item_id, []).append(delta)
+
+    def settle_partial(self) -> ProjectionResult:
+        """Project the streamed text of agentMessage items that never reached ``item/completed``.
+
+        Called when a turn ends interrupted or with an error: the deltas were already shown to the
+        user, so they become the partial assistant row and ``final_text`` instead of being dropped in
+        favour of the generic failed-turn placeholder (#171232). Empty when nothing was streamed, so
+        a crash before the first delta stays the honest empty state. Idempotent: the buffers clear.
+        """
+        if not self._open_text:
+            return ProjectionResult()
+        text = "".join("".join(chunks) for chunks in self._open_text.values())
+        self._open_text.clear()
+        if not text.strip():
+            return ProjectionResult()
+        return ProjectionResult(messages=[self._assistant_message(text)], final_text=text)
+
     def _project_agent_message(self, item: dict) -> ProjectionResult:
         text = item.get("text") or ""
+        item_id = str(item.get("id") or "")
+        if item_id:
+            self._completed_agent_ids.add(item_id)
+        self._open_text.pop(item_id, None)
+        # Unidentified deltas (no itemId) belong to the message that just completed.
+        self._open_text.pop("", None)
         return ProjectionResult(messages=[self._assistant_message(text)], final_text=text)
 
     @staticmethod

@@ -130,6 +130,13 @@ def make_session(client: FakeClient, **kwargs) -> CodexAppServerSession:
     )
 
 
+class DyingClient(FakeClient):
+    """Alive until its queued notifications drain, then the child is gone (killed mid-stream)."""
+
+    def is_alive(self) -> bool:
+        return super().is_alive() and bool(self._notifications)
+
+
 # ---- choice mapping ----
 
 class TestApprovalChoiceMapping:
@@ -311,6 +318,100 @@ class TestRunTurn:
         assert r.turn_id == "turn-fake-001"
 
 
+def _queue_partial_answer(client, item_id="m1", chunks=("hello ", "wor")):
+    """An agentMessage that streams deltas but never reaches item/completed."""
+    client.queue_notification("item/started", threadId="t", turnId="tu1",
+                              item={"type": "agentMessage", "id": item_id, "text": ""})
+    for chunk in chunks:
+        client.queue_notification("item/agentMessage/delta", threadId="t", turnId="tu1",
+                                  itemId=item_id, delta=chunk)
+
+
+class TestStreamedTextOnUnfinishedTurn:
+    """#171232: streamed item/agentMessage/delta text is the user-visible reply; a cancel or a dead
+    app-server must not throw it away in favour of the generic failed-turn placeholder."""
+
+    def test_interrupted_turn_keeps_streamed_text_as_the_partial_row(self):
+        client = FakeClient()
+        _queue_partial_answer(client)
+        client.queue_notification("turn/completed", threadId="t",
+                                  turn={"id": "tu1", "status": "interrupted", "error": None})
+
+        r = make_session(client).run_turn("hi", turn_timeout=2.0)
+
+        assert r.interrupted is True
+        assert r.final_text == "hello wor"
+        assert [m["content"] for m in r.projected_messages if m["role"] == "assistant"] == ["hello wor"]
+
+    def test_dead_app_server_after_deltas_keeps_the_streamed_text(self):
+        client = DyingClient()
+        _queue_partial_answer(client)
+
+        r = make_session(client).run_turn("hi", turn_timeout=2.0, notification_poll_timeout=0.0)
+
+        assert r.error and "exited unexpectedly" in r.error
+        assert r.final_text == "hello wor"
+        assert [m["content"] for m in r.projected_messages if m["role"] == "assistant"] == ["hello wor"]
+
+    def test_crash_before_any_delta_keeps_final_text_empty(self):
+        """Nothing was streamed: the place/empty state stays honest (conversation_loop writes the notice)."""
+        client = DyingClient()  # no queued notifications: dies at the first poll
+
+        r = make_session(client).run_turn("hi", turn_timeout=2.0, notification_poll_timeout=0.0)
+
+        assert r.error and r.final_text == ""
+        assert not any(m["role"] == "assistant" for m in r.projected_messages)
+
+    def test_only_whitespace_deltas_do_not_make_a_partial_row(self):
+        client = FakeClient()
+        _queue_partial_answer(client, chunks=("  ", "\n"))
+        client.queue_notification("turn/completed", threadId="t",
+                                  turn={"id": "tu1", "status": "interrupted", "error": None})
+
+        r = make_session(client).run_turn("hi", turn_timeout=2.0)
+
+        assert r.final_text == ""
+        assert not any(m["role"] == "assistant" for m in r.projected_messages)
+
+    def test_completed_turn_is_unchanged_and_deltas_do_not_double_the_row(self):
+        client = FakeClient()
+        _queue_partial_answer(client)
+        client.queue_notification("item/completed", threadId="t", turnId="tu1",
+                                  item={"type": "agentMessage", "id": "m1", "text": "hello world"})
+        client.queue_notification("turn/completed", threadId="t",
+                                  turn={"id": "tu1", "status": "completed", "error": None})
+
+        r = make_session(client).run_turn("hi", turn_timeout=2.0)
+
+        assert (r.final_text, r.interrupted, r.error) == ("hello world", False, None)
+        assert [m["content"] for m in r.projected_messages if m["role"] == "assistant"] == ["hello world"]
+
+    def test_a_late_delta_of_a_completed_item_never_becomes_a_partial(self):
+        client = FakeClient()
+        client.queue_notification("item/completed", threadId="t", turnId="tu1",
+                                  item={"type": "agentMessage", "id": "m1", "text": "done"})
+        client.queue_notification("item/agentMessage/delta", threadId="t", turnId="tu1", itemId="m1", delta="done")
+        client.queue_notification("turn/completed", threadId="t",
+                                  turn={"id": "tu1", "status": "interrupted", "error": None})
+
+        r = make_session(client).run_turn("hi", turn_timeout=2.0)
+
+        assert r.final_text == "done"
+        assert [m["content"] for m in r.projected_messages if m["role"] == "assistant"] == ["done"]
+
+    def test_a_partial_after_a_completed_message_is_kept_beside_it(self):
+        """Message 1 completed, message 2 was still streaming when the turn was cancelled: both are shown."""
+        client = FakeClient()
+        client.queue_notification("item/completed", threadId="t", turnId="tu1",
+                                  item={"type": "agentMessage", "id": "m1", "text": "first part"})
+        _queue_partial_answer(client, item_id="m2", chunks=("second ", "part"))
+        client.queue_notification("turn/completed", threadId="t",
+                                  turn={"id": "tu1", "status": "interrupted", "error": None})
+
+        r = make_session(client).run_turn("hi", turn_timeout=2.0)
+
+        assert r.interrupted is True
+        assert [m["content"] for m in r.projected_messages if m["role"] == "assistant"] == ["first part", "second part"]
 
     def test_reply_accepted_at_the_deadline_is_marked_unconfirmed(self):
         """The reply arrived but turn/completed (and the usage codex reports before it) did not: the turn is
