@@ -120,6 +120,41 @@ def worker_birth(proc) -> float:
     return process_birth(proc)
 
 
+def ancestor_pids(proc, hops: int) -> list[int]:
+    """PIDs of *proc*'s ancestors, nearest first, walking one ``ppid`` link at a time.
+
+    ``psutil.Process.parents()`` builds the whole chain before returning and its per-link
+    ``parent()`` tolerates only ``NoSuchProcess``: where an ancestor cannot be inspected — unrooted
+    Android/Termux (``/proc/stat`` unreadable, so ``create_time()`` raises ``AccessDenied``), firejail
+    with ``ptrace_scope=1``, hardened containers with an unreadable ``/proc/1`` — it raises and
+    discards the ancestors already found. The managed-worker handshake then never reaches its owner
+    (#175942). Here an unreadable, vanished or cyclic link ends the walk and returns the chain
+    collected so far; ``hops`` bounds it to the caller's launcher depth.
+
+    The recycled-ppid fence stays, through :func:`worker_birth` (the kernel start ticks on Linux —
+    the read that keeps working on the device) instead of ``create_time()``: a parent born after its
+    child is a reused ppid and ends the chain, as psutil's ``parent()`` does. Never repeats a pid.
+    """
+    import psutil
+    chain: list[int] = []
+    seen = {getattr(proc, "pid", None)}
+    child = proc
+    for _ in range(max(0, int(hops))):
+        try:
+            ppid = child.ppid()
+            if not ppid or ppid <= 0 or ppid in seen:
+                break
+            parent = psutil.Process(ppid)
+            if worker_birth(parent) > worker_birth(child):
+                break  # the ppid was reused by a process born after this one
+        except (psutil.Error, ValueError, OSError):
+            break
+        chain.append(ppid)
+        seen.add(ppid)
+        child = parent
+    return chain
+
+
 def boot_start(proc) -> Optional[float]:
     """Seconds from boot to the start of the ``psutil.Process`` *proc* on Linux; ``None`` elsewhere.
 

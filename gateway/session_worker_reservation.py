@@ -38,12 +38,13 @@ def verify_worker_identity(process, hello):
         if handle.ppid() != os.getpid() or handle.status() == psutil.STATUS_ZOMBIE:
             raise AuthorityRefusal('permission_denied')
         worker = psutil.Process(pid)
-        from hermes_cli.process_identity import worker_birth
+        from hermes_cli.process_identity import ancestor_pids, worker_birth
         birth = worker_birth(worker)  # kernel start: stable across clock steps (#140580) and btime re-anchors
         if birth != hello['birth'] or not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE:
             raise AuthorityRefusal('permission_denied')
-        # psutil's parent() already refuses a recycled ppid (parent born after child).
-        chain = [p.pid for p in worker.parents()[:MAX_LAUNCHER_HOPS]]
+        # Walked one ppid link at a time (recycled ppid still refused): unreadable ancestors on the
+        # same host (Termux / hardened containers) shorten the chain instead of refusing the worker.
+        chain = ancestor_pids(worker, MAX_LAUNCHER_HOPS)
     except psutil.Error as exc:
         raise AuthorityRefusal('worker_not_live') from exc
     if pid != process.pid and process.pid not in chain:
