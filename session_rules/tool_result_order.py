@@ -1,8 +1,9 @@
 """The tool-run passes of ``session_rules.turns.repair_message_sequence``: pair every result with a call.
 
-Each pass reads the contiguous tool run that directly follows one assistant row. A result that answers
-no call of that row is dropped, a call the run does not answer is pruned, and a run whose results are
-out of call order is put back in call order.
+Each pass reads the contiguous tool run that directly follows one assistant row. A plain assistant row
+written mid-batch (a ``hermes send`` mirror) does not close the run: results it split off are moved back
+into the run they answer. A result that answers no call of that row is dropped, a call the run does not
+answer is pruned, and a run whose results are out of call order is put back in call order.
 
 The order pass exists because a concurrent batch makes each result durable as soon as it finishes
 (``agent.tool_batch_publication``): a fast call that finished before a slow, earlier one is stored
@@ -18,6 +19,89 @@ passes share are imported inside each pass.
 from __future__ import annotations
 
 from typing import Any, Optional
+
+
+def reattach_interrupted_batch_results(messages: list[Any]) -> tuple[list[Any], int]:
+    """Pass 0: a plain assistant row appended while a batch is still running (a ``hermes send``
+    mirror written to the durable transcript between two receipts) does not close the batch. A tool
+    result behind such a row that answers a still-unanswered call of the batch is moved back into the
+    batch's run, and the interposed rows follow the run: without it the missing calls project UNKNOWN
+    notices and the real results are dropped as stray.
+
+    ``assistant(calls A,B,C) tool(A) assistant(text) tool(B) tool(C)`` becomes
+    ``assistant(calls A,B,C) tool(A) tool(B) tool(C) assistant(text)``.
+    A user row still closes the run: a result displaced past a user turn stays stray.
+    """
+    from session_rules.plain_batches import plain_run_end
+    from session_rules.recovery import (
+        _matching_call_indices, _run_ownership, accepted_call_hits, is_projected_orphan, tool_run_end,
+    )
+    from session_rules.turns import TOOL_CALL_UIDS, ordered_tool_call_uids
+
+    current = list(messages)
+    repairs = 0
+    i = 0
+    while i < len(current):
+        msg = current[i]
+        if not (isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("tool_calls")):
+            i += 1
+            continue
+        if plain_run_end(current, i):
+            i += 1
+            continue
+        calls = list(msg["tool_calls"])
+        call_uids = ordered_tool_call_uids(calls, msg.get(TOOL_CALL_UIDS))
+        run_end = tool_run_end(current, i + 1)
+        j = run_end
+        while j < len(current) and _is_interposed_assistant(current[j]):
+            j += 1
+        if j == run_end or j >= len(current) or not isinstance(current[j], dict) or current[j].get("role") != "tool":
+            i += 1
+            continue
+        group_vars, group_uids, group_pids, group_names, _members, owned, _proj = _run_ownership(
+            calls, call_uids, current[i + 1:run_end],
+        )
+        if not group_vars:
+            i += 1
+            continue
+        claimed: list[int] = []
+        for idx in range(j, tool_run_end(current, j)):
+            row = current[idx]
+            if is_projected_orphan(row):
+                continue
+            hits = _matching_call_indices(
+                row, group_vars, group_uids, call_primary_ids=group_pids, call_names=group_names,
+            )
+            if not accepted_call_hits(row, hits, group_vars, group_uids, call_names=group_names):
+                continue
+            unowned = [g for g in hits if g not in owned]
+            if not unowned:
+                continue
+            owned.update(unowned)
+            claimed.append(idx)
+        if not claimed:
+            i += 1
+            continue
+        moved = set(claimed)
+        claimed_rows = [current[idx] for idx in claimed]
+        rest = [row for idx, row in enumerate(current) if idx not in moved]
+        # Claimed rows all sit after run_end, so run_end still addresses the same slot in ``rest``.
+        current = rest[:run_end] + claimed_rows + rest[run_end:]
+        repairs += 1
+        # The run grew; re-scan this assistant for another interposed block.
+        if repairs > len(messages):
+            break
+    return (current if repairs else messages), repairs
+
+
+def _is_interposed_assistant(row: Any) -> bool:
+    """A plain assistant turn (no tool calls, not a codex interim) that may sit inside a batch."""
+    from session_rules.turns import _is_codex_interim
+
+    return (
+        isinstance(row, dict) and row.get("role") == "assistant"
+        and not row.get("tool_calls") and not _is_codex_interim(row)
+    )
 
 
 def drop_stray_tool_results(messages: list[dict]) -> tuple[list[dict], int]:

@@ -1505,3 +1505,64 @@ def test_repair_records_dropped_tool_row_on_survivor(dropped, ahead):
     assert repairs == 1
     assert len(messages) == 1
     assert messages[0]["_absorbed_row_ids"] == [21]
+
+
+# ── a plain assistant row written mid-batch (hermes send mirror) (#178457) ──
+
+_MID_BATCH_CALLS = [
+    {"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+    {"id": "call_2", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+    {"id": "call_3", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+]
+
+
+def _mid_batch_rows():
+    return [
+        {"role": "user", "content": "Please look at three things."},
+        {"role": "assistant", "content": "", "tool_calls": list(_MID_BATCH_CALLS)},
+        {"role": "tool", "tool_call_id": "call_1", "tool_name": "terminal", "content": "RESULT ONE"},
+        {"role": "assistant", "content": "The backup is finished."},  # `hermes send` mirror
+        {"role": "tool", "tool_call_id": "call_2", "tool_name": "terminal", "content": "RESULT TWO"},
+        {"role": "tool", "tool_call_id": "call_3", "tool_name": "read_file", "content": "RESULT THREE"},
+        {"role": "assistant", "content": "All three are fine."},
+    ]
+
+
+def test_repair_keeps_batch_results_split_by_a_mirrored_assistant_row():
+    """A plain assistant row appended while a tool batch is running is not a new turn: the
+    results written after it still answer the open batch, not orphans (#178457)."""
+    from agent.compaction.context_compressor import _DB_PERSISTED_MARKER
+    from session_rules.turns import repair_message_sequence
+
+    rows = []
+    for row in _mid_batch_rows():
+        row[_DB_PERSISTED_MARKER] = True
+        rows.append(row)
+
+    repair_message_sequence(None, rows, store_read=True)
+
+    assert [m["role"] for m in rows] == ["user", "assistant", "tool", "tool", "tool", "assistant"]
+    assert [m["tool_call_id"] for m in rows if m["role"] == "tool"] == ["call_1", "call_2", "call_3"]
+    assert [m["content"] for m in rows if m["role"] == "tool"] == ["RESULT ONE", "RESULT TWO", "RESULT THREE"]
+    assert not any(m.get("_projected_orphan") for m in rows)
+    assert "The backup is finished." in rows[-1]["content"] and "All three are fine." in rows[-1]["content"]
+
+
+def test_store_read_keeps_every_result_of_a_batch_split_by_a_mirrored_row(tmp_path):
+    """The durable shape #178457 hit: read_conversation(repair_alternation=True) must return
+    all three real results after a mirrored assistant row landed between them."""
+    from persistence.conversation.messages import ConversationRequest
+
+    db = storage_handle(tmp_path)
+    sid = "20261229_000000_midbatch"
+    seed_session(db, sid, "telegram")
+    seed_messages(db, sid, *_mid_batch_rows())
+
+    rows = [
+        m.as_openai_message()
+        for m in db.messages.read_conversation(sid, ConversationRequest(repair_alternation=True))
+    ]
+
+    tools = [m for m in rows if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tools] == ["call_1", "call_2", "call_3"]
+    assert [m["content"] for m in tools] == ["RESULT ONE", "RESULT TWO", "RESULT THREE"]
