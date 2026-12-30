@@ -184,6 +184,21 @@ def bind_init_fallback_runtime(agent) -> None:
     agent._use_prompt_caching, agent._use_native_cache_layout = agent._anthropic_prompt_cache_policy()
 
 
+def routed_login(client) -> Any:
+    """The login a router-resolved client sends: its own ``api_key``, or — for an agent-CLI plugin
+    client that hides it behind a placeholder — the pooled login the router built it with (#179477),
+    so the agent's key, pool-entry identity and 429 rotation carry the real login."""
+    from agent.credential_pool_plugin import client_login
+    return client_login(client) or getattr(client, "api_key", None)
+
+
+def init_fallback_key(client) -> Any:
+    """The key an Anthropic-wire init-fallback rung is built with: a callable per-request token
+    provider stays the callable; otherwise the client's real login (:func:`routed_login`)."""
+    key_provider = vars(client).get("_api_key_provider")
+    return key_provider if callable(key_provider) else routed_login(client)
+
+
 def recompute_init_fallback_api_mode(agent, fb_client, fb: dict) -> None:
     """Give an init-time fallback its own api_mode instead of the unreachable primary's.
 

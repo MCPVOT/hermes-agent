@@ -755,9 +755,8 @@ def _init_fallback_client_kwargs(agent, pick) -> Optional[dict[str, Any]]:
     # The rung speaks the Anthropic wire (#141486, #150445): build the native client, as the
     # per-turn fallback does, on the rung's endpoint (route identity and snapshot follow it).
     agent.base_url = str(pick.client.base_url)
-    _key_provider = vars(pick.client).get("_api_key_provider")
-    _init_anthropic_client(agent, _key_provider if callable(_key_provider) else pick.client.api_key,
-                           agent.base_url, _provider_timeout)
+    from agent.agent_init_fallback import init_fallback_key
+    _init_anthropic_client(agent, init_fallback_key(pick.client), agent.base_url, _provider_timeout)
     return None
 
 
@@ -946,7 +945,8 @@ def _host_default_headers_factory(base_url: str):
 def _client_kwargs_from_routed(client, timeout) -> dict[str, Any]:
     """OpenAI-client kwargs mirroring a router-resolved client, keeping its provider headers
     (SDK stores them in ``_custom_headers``; older/mocked clients expose ``default_headers``)."""
-    kwargs = {"api_key": client.api_key, "base_url": str(client.base_url)}
+    from agent.agent_init_fallback import routed_login
+    kwargs = {"api_key": routed_login(client), "base_url": str(client.base_url)}
     if timeout is not None:
         kwargs["timeout"] = timeout
     headers = (
