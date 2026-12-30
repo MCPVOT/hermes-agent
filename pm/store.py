@@ -218,16 +218,58 @@ def hash_url(url: str) -> str:
     return retry_network(request)
 
 
-def _tar_filter(member, dest: str):
+def _destination_ignores_case(dest: Path) -> bool:
+    """Whether *dest* resolves names case-insensitively (a macOS/Windows disk shared into Linux).
+
+    One probe per extraction: a unique temp file whose case-swapped name resolves to the same
+    entry means the filesystem folds case. Any OSError answers False — the caller then keeps the
+    case-sensitive rules byte-identical. The probe file is always removed.
+    """
+    name = f"pm-case-probe-{os.getpid()}-{time.monotonic_ns()}.tmp"
+    probe = Path(dest) / name
+    swapped = Path(dest) / name.replace("pm-case-probe", "PM-CASE-PROBE")
+    try:
+        probe.write_bytes(b"pm")
+        return swapped.exists() and os.path.samefile(probe, swapped)
+    except OSError:
+        return False
+    finally:
+        with suppress(OSError):
+            os.unlink(probe)
+
+
+def _is_case_self_symlink(name: str, target: str) -> bool:
+    """Whether the symlink *name* -> *target* points at itself once name case is ignored.
+
+    python-build-standalone's terminfo ships ``n/ncr260vt300wpp`` and the link
+    ``N/NCR260VT300WPP -> ../n/ncr260vt300wpp``. On a case-insensitive disk those are one entry:
+    the link loops on itself (ELOOP) and the install dies (#179521). Archive names use ``/``, so
+    both sides are normalized with posixpath.
+    """
+    import posixpath
+
+    name = name.rstrip("/")
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+    return resolved.casefold() == name.casefold()
+
+
+def _tar_filter(member, dest: str, ignores_case: bool = False):
     """The stdlib 'data' filter, with symlink targets resolved from the link's own
     directory. Bootstrap interpreters (Ubuntu 22.04 ships 3.10) resolve them from
-    the archive root and reject python-build-standalone's terminfo links."""
+    the archive root and reject python-build-standalone's terminfo links.
+
+    On a destination that ignores case, a link that would name its own target is skipped:
+    creating it is a self-loop (ELOOP, #179521). The containment checks still run for every
+    other member whatever *ignores_case* says.
+    """
     import tarfile
 
     if member.issym():
         if os.path.isabs(member.linkname):
             raise tarfile.AbsoluteLinkError(member)
         name = member.name.rstrip("/")
+        if ignores_case and _is_case_self_symlink(name, member.linkname):
+            return None
         placed = os.path.realpath(os.path.join(dest, name))
         link_dir = os.path.dirname(name)
         target = os.path.realpath(os.path.join(dest, link_dir, member.linkname))
@@ -248,7 +290,8 @@ def extract_tar(archive: Path | IO[bytes], dest: Path) -> None:
     real_dest = os.path.realpath(dest)
     opened = tarfile.open(archive) if isinstance(archive, (str, os.PathLike)) else tarfile.open(fileobj=archive)
     with _links_dropped_on_failure(dest), opened as tf:
-        tf.extractall(dest, filter=lambda member, path: _tar_filter(member, real_dest))  # noqa: S202 -- callable filter: _tar_filter enforces containment (data_filter plus in-tree links)
+        ignores_case = _destination_ignores_case(dest)
+        tf.extractall(dest, filter=lambda member, path: _tar_filter(member, real_dest, ignores_case))  # noqa: S202 -- callable filter: _tar_filter enforces containment (data_filter plus in-tree links)
     if dropped := _drop_escaping_links(dest):
         link, real = dropped[0]
         raise tarfile.LinkOutsideDestinationError(tarfile.TarInfo(os.path.relpath(link, real_dest)), real)
@@ -305,6 +348,7 @@ def _extract_zip(archive: Path, dest: Path) -> None:
 
     with _links_dropped_on_failure(dest), zipfile.ZipFile(archive) as zf:
         symlinks: list[tuple] = []
+        ignores_case = _destination_ignores_case(dest)
         for info in zf.infolist():
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
@@ -314,17 +358,19 @@ def _extract_zip(archive: Path, dest: Path) -> None:
             if mode & 0o111 and written.is_file():
                 written.chmod(mode & 0o777)
         for info, target in symlinks:
-            _zip_symlink(info.filename, target, dest)
+            _zip_symlink(info.filename, target, dest, ignores_case)
     _drop_escaping_links(dest)  # the same silent skip a single out-of-tree link gets
 
 
-def _zip_symlink(member: str, target: str, dest: Path) -> None:
+def _zip_symlink(member: str, target: str, dest: Path, ignores_case: bool = False) -> None:
     root = dest.resolve()
     link = (root / member).resolve()
     if not link.is_relative_to(root):
         return
     if Path(target).is_absolute():
         return
+    if ignores_case and _is_case_self_symlink(member, target):
+        return  # the link would resolve to itself (ELOOP); its `except OSError` fallback would clobber the file
     resolved = (link.parent / target).resolve()
     if not resolved.is_relative_to(root):
         return

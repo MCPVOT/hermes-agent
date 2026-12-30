@@ -19,6 +19,7 @@ pinning pm's truthful win32 degradation.
 from __future__ import annotations
 
 import io
+import os
 import stat
 import sys
 import tarfile
@@ -27,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from pm import store
 from pm.store import extract, flatten_single_dir
 
 posix_only = pytest.mark.platforms("posix")  # POSIX symlink/mode semantics
@@ -535,3 +537,79 @@ class TestStoreIsolation:
         weird.write_bytes(b"not really")
         with pytest.raises(ValueError, match="unsupported archive"):
             extract(weird, tmp_path / "dest")
+
+
+@posix_only
+class TestCaseInsensitiveDestinations:
+    """python-build-standalone's terminfo ships ``share/terminfo/n/ncr260vt300wpp`` and the link
+    ``share/terminfo/N/NCR260VT300WPP -> ../n/ncr260vt300wpp``. On a case-insensitive disk (macOS
+    APFS shared over virtiofs into Linux) those two names are one entry: the link points at
+    itself and the unpack dies with ELOOP, so the install never finishes (#179521). The probe
+    and the one case-self rule skip that member only."""
+
+    DATA = b"TERMINFO-BYTES"
+
+    def _terminfo_tar(self, tmp_path: Path) -> Path:
+        archive = tmp_path / "python.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            entry = tarfile.TarInfo("share/terminfo/n/ncr260vt300wpp")
+            entry.size = len(self.DATA)
+            tf.addfile(entry, io.BytesIO(self.DATA))
+            _tar_symlink(tf, "share/terminfo/N/NCR260VT300WPP", "../n/ncr260vt300wpp")
+        return archive
+
+    def test_a_case_self_terminfo_link_is_skipped_on_a_case_insensitive_destination(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(store, "_destination_ignores_case", lambda dest: True, raising=False)
+        dest = tmp_path / "dest"
+
+        extract(self._terminfo_tar(tmp_path), dest)
+
+        assert not os.path.lexists(dest / "share" / "terminfo" / "N" / "NCR260VT300WPP")
+        assert (dest / "share" / "terminfo" / "n" / "ncr260vt300wpp").read_bytes() == self.DATA
+
+    def test_a_case_self_zip_link_does_not_clobber_the_file(self, tmp_path, monkeypatch):
+        """The zip path's `except OSError: link.write_text(target)` fallback used to overwrite the
+        real file (same entry after case folding) with the target path text."""
+        monkeypatch.setattr(store, "_destination_ignores_case", lambda dest: True, raising=False)
+        archive = tmp_path / "python.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            _add_file(zf, "share/terminfo/n/ncr260vt300wpp", self.DATA)
+            _add_symlink(zf, "share/terminfo/N/NCR260VT300WPP", "../n/ncr260vt300wpp")
+        dest = tmp_path / "dest"
+
+        extract(archive, dest)
+
+        assert not os.path.lexists(dest / "share" / "terminfo" / "N" / "NCR260VT300WPP")
+        assert (dest / "share" / "terminfo" / "n" / "ncr260vt300wpp").read_bytes() == self.DATA
+
+    @pytest.mark.parametrize("ignores_case", [False, True])
+    def test_a_normal_symlink_is_still_created(self, tmp_path, monkeypatch, ignores_case):
+        monkeypatch.setattr(store, "_destination_ignores_case", lambda dest: ignores_case, raising=False)
+        archive = tmp_path / "py.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            entry = tarfile.TarInfo("bin/py3.14")
+            entry.size = 2
+            tf.addfile(entry, io.BytesIO(b"PY"))
+            _tar_symlink(tf, "bin/py", "py3.14")
+        dest = tmp_path / "dest"
+
+        extract(archive, dest)
+
+        assert (dest / "bin" / "py").is_symlink()
+        assert (dest / "bin" / "py").read_bytes() == b"PY"
+
+    def test_containment_checks_still_apply_on_a_case_insensitive_destination(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(store, "_destination_ignores_case", lambda dest: True, raising=False)
+        archive = tmp_path / "escape.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            _tar_symlink(tf, "a/b/escape", "../../../outside.txt")
+
+        with pytest.raises(tarfile.FilterError):
+            extract(archive, tmp_path / "dest")
+
+    def test_the_case_probe_is_false_here_and_leaves_no_file(self, tmp_path):
+        probe = getattr(store, "_destination_ignores_case", None)
+        assert callable(probe), "pm.store._destination_ignores_case is missing"
+
+        assert probe(tmp_path) is False
+        assert not [entry for entry in tmp_path.iterdir() if entry.name.startswith("pm-case-probe")]
