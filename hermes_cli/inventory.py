@@ -162,6 +162,13 @@ def build_models_payload(
     if moa_row is not None:
         rows = [moa_row] + _without_slug(rows, "moa")
 
+    # A plugin provider can hold its credential where no credential probe looks: keep the current
+    # one's row (with its profile catalog) so a picker can show or re-select the session's model.
+    plugin_row = _current_plugin_provider_row(
+        ctx, rows, non_blocking_catalogs=non_blocking_catalogs, refresh=refresh)
+    if plugin_row is not None:
+        rows = [*rows, plugin_row]
+
     if explicit_only:
         rows = _filter_explicit_provider_rows(rows, ctx)
         # If the current provider lost its credential, list_authenticated_providers() omits it; keep
@@ -989,6 +996,61 @@ def _append_unconfigured_rows(
             continue
         extras.append(_canonical_row(entry, cur, models=[], total_models=0, source="canonical"))
     return extras
+
+
+def _current_plugin_provider_row(
+    ctx: ConfigContext, rows: list[dict], *, non_blocking_catalogs: bool = False, refresh: bool = False,
+) -> dict | None:
+    """Row for ``ctx.current_provider`` when it is a plugin provider that got no credentialed row.
+
+    A plugin model-provider can keep its credential outside env / ``auth.json`` / the credential
+    pool (an external-process CLI, a key in the plugin's own config), so
+    ``list_authenticated_providers`` finds nothing to count and emits no row even while the session
+    runs on it; a picker then cannot show or re-select the session's model (#165038). The row is
+    built like ``/model``'s — the profile's catalog (disk cache / live fetch, else the profile's
+    curated ``fallback_models``, else the saved model) — and ``_apply_picker_hints`` still marks it
+    unauthenticated so the provider's next step stays visible. ``excluded_providers`` and a
+    ``providers.<name>.enabled: false`` entry hide it like any other row. Built-in providers keep
+    their own credentialed/skeleton rules.
+    """
+    from hermes_cli.config import is_provider_enabled
+    from hermes_cli.models import cached_provider_model_ids
+    from providers import get_provider_profile, provider_source
+
+    slug = str(ctx.current_provider or "").strip().lower()
+    if not slug or provider_source(slug) not in ("user", "runtime"):
+        return None
+    profile = get_provider_profile(slug)
+    if profile is None or profile.name.lower() != slug:
+        return None
+    if any(_slug(r) == slug and r.get("models") for r in rows):
+        return None
+    names = {slug, *(a.lower() for a in profile.aliases)}
+    excluded = {str(p).strip().lower() for p in (ctx.excluded_providers or []) if p}
+    if names & excluded:
+        return None
+    user_providers = {
+        str(k).strip().lower(): v for k, v in (ctx.user_providers or {}).items()
+    } if isinstance(ctx.user_providers, dict) else {}
+    for name in names:
+        cfg = user_providers.get(name)
+        if isinstance(cfg, dict) and not is_provider_enabled(cfg):
+            return None
+    models = list(cached_provider_model_ids(slug, force_refresh=refresh, non_blocking=non_blocking_catalogs))
+    if not models:
+        models = list(profile.static_models or profile.fallback_models or ())
+    current_model = str(ctx.current_model or "").strip()
+    if current_model and current_model not in models:
+        from hermes_cli.model_retirement import model_retirement
+        from hermes_cli.models import _model_requires_account_discovery
+
+        # Same rule /model's finalize pass uses for a current row: keep the saved model selectable
+        # unless it is retired or needs account discovery.
+        if not (_model_requires_account_discovery(slug, current_model) or model_retirement(slug, current_model)):
+            models = [current_model, *models]
+    return {"slug": slug, "name": profile.display_name or profile.name, "is_current": True,
+            "is_user_defined": False, "models": models, "total_models": len(models),
+            "source": "plugin-profile"}
 
 
 def _anthropic_oauth_credentials_present() -> bool:
