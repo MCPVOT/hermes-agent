@@ -728,9 +728,11 @@ def has_xai_credentials() -> bool:
     Deliberately avoids :func:`resolve_xai_http_credentials` (disk locks, OAuth network
     refresh) — hot-paint callers and ``WebSearchProvider.is_available()`` must not do network
     I/O. Checks, fast-to-slow: ``XAI_API_KEY``; ``providers.xai-oauth.tokens.access_token`` in
-    ``auth.json``; any ``credential_pool.xai-oauth`` entry with an ``access_token`` (pool-only
-    multi-account grants never write the providers singleton). Returns False on any exception
-    so a corrupted auth store can't block other availability scans.
+    ``auth.json``; any ``credential_pool.xai-oauth`` entry with an ``access_token`` that the pool
+    has not marked terminally dead (pool-only multi-account grants never write the providers
+    singleton; a dead row is skipped by the resolver exactly like ``_xai_oauth_state_from_store``
+    skips it, so counting it would list tools whose every call then reports missing credentials).
+    Returns False on any exception so a corrupted auth store can't block other availability scans.
     """
     from agent.secret_scope import get_secret
 
@@ -745,9 +747,11 @@ def has_xai_credentials() -> bool:
         tokens = _dict_get(_dict_get(_dict_get(store, "providers"), "xai-oauth"), "tokens")
         if str(_dict_get(tokens, "access_token") or "").strip():
             return True
+        from agent.credential_pool import STATUS_DEAD  # health: allow PLC0415 -- credential_pool imports hermes_cli.auth at module top
         entries = _dict_get(_dict_get(store, "credential_pool"), "xai-oauth")
         return isinstance(entries, list) and any(
-            isinstance(e, dict) and str(e.get("access_token", "") or "").strip() for e in entries
+            isinstance(e, dict) and str(e.get("access_token", "") or "").strip()
+            and e.get("last_status") != STATUS_DEAD for e in entries
         )
     except Exception:
         return False
